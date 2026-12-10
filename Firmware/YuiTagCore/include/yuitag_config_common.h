@@ -19,8 +19,10 @@
 #endif
 
 // ---- BLE Company ID ----
-#define YUITAG_COMPANY_ID           0x7722
-#define YUITAG_ADV_VERSION_V2       0x02
+#define YUITAG_COMPANY_ID               0x7722
+#define YUITAG_ADV_VERSION_V2           0x02
+#define YUITAG_ADV_BATTERY_UNAVAILABLE  0xFF
+#define YUITAG_ADV_MFR_LEN              11    // [CompanyID(2)][Ver(1)][UID(6)][Flags(1)][Batt(1)]
 
 // ---- Advertising StateFlags Bits (V2) ----
 #define ADV_FLAG_BOUND              0x01  // Bit 0: 1=已绑定, 0=未绑定
@@ -115,19 +117,17 @@
 #define STATUS_FAILED               0x0B
 #define STATUS_AES_DECRYPT_ERROR    0x0C
 #define STATUS_CRC_ERROR            0x0D
+#define STATUS_AUTH_ERROR           STATUS_CRC_ERROR
 #define STATUS_UNKNOWN_CMD          0xFF
 
-// ---- Bind verify status ----
-#define BIND_VERIFY_OK              0x01
-#define BIND_VERIFY_FAIL            0x00
-
 // ---- Frame format ----
-#define FRAME_OVERHEAD              1
-#define FRAME_MIN_LEN               3
+#define FRAME_PLAIN_MIN_LEN         2
 #define V2_HEADER_LEN               4     // [Seq(1B), RandomSalt(3B)]
-#define CMD_DECRYPT_BUF_MAX_LEN     40
+#define V2_TAG_LEN                  4     // Truncated HMAC-SHA256 tag
+#define V2_OVERHEAD_LEN             (V2_HEADER_LEN + V2_TAG_LEN)
+#define CMD_DECRYPT_BUF_MAX_LEN     36
 #define PARAM_READ_BUF_MAX_LEN      40
-#define PARAM_DECRYPT_BUF_MAX_LEN   208
+#define PARAM_DECRYPT_BUF_MAX_LEN   204
 
 
 // ---- Default regular BLE TX power (dBm) and hardware boundaries ----

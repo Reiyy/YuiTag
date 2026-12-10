@@ -264,9 +264,15 @@ void yuitag_device_on_disconnected(YuiTagDevice *dev)
         dev->pendingParamSave = true;
     }
 
+#ifndef IS_SPARKS
+    if (dev->otaAuthorized) {
+        dev->otaAuthorized = false;
+        platform_ota_deauthorize();
+    }
+#endif
+
     if (!dev->isBound) {
 #ifndef IS_SPARKS
-        dev->otaAuthorized = false;
         if (yuitag_crypto_ecdh_ready()) {
             yuitag_crypto_ecdh_cleanup();
         }
@@ -281,7 +287,7 @@ void yuitag_device_on_disconnected(YuiTagDevice *dev)
     platform_log("[GATT] Disconnected");
 }
 
-// V2 帧解密与 CRC-8 校验: [Seq(1B), Salt(3B), AES_CTR(IV=[Seq,Salt,0..0], [CmdID, Payload..., CRC8])]
+// V2 帧认证与解密: [Seq(1B), Salt(3B), AES_CTR(IV=[Seq,Salt,0..0], [CmdID, Payload...]), HMAC_Tag(4B)]
 static uint8_t decrypt_frame_v2(const uint8_t *cipherData, size_t len,
                                 uint8_t *plainOut, size_t maxPlainLen,
                                 size_t *outPlainLen, uint8_t *outSeq)
@@ -289,27 +295,31 @@ static uint8_t decrypt_frame_v2(const uint8_t *cipherData, size_t len,
     if (outPlainLen) *outPlainLen = 0;
     if (outSeq) *outSeq = (cipherData && len >= 1) ? cipherData[0] : 0x00;
 
-    if (!cipherData || !plainOut || len < (V2_HEADER_LEN + 2)) {
+    if (!cipherData || !plainOut || len < (V2_HEADER_LEN + FRAME_PLAIN_MIN_LEN + V2_TAG_LEN)) {
         return STATUS_FAILED;
     }
 
-    size_t v2Len = len - V2_HEADER_LEN;
-    if (v2Len > maxPlainLen) {
+    size_t plainLen = len - V2_HEADER_LEN - V2_TAG_LEN;
+    if (plainLen > maxPlainLen) {
         return STATUS_FAILED;
+    }
+
+    if (!yuitag_crypto_has_aes_key()) {
+        return STATUS_AES_DECRYPT_ERROR;
+    }
+
+    size_t authDataLen = V2_HEADER_LEN + plainLen;
+    if (!yuitag_crypto_verify_hmac_tag4(cipherData, authDataLen, cipherData + authDataLen)) {
+        return STATUS_AUTH_ERROR;
     }
 
     uint8_t iv[16] = { 0 };
     memcpy(iv, cipherData, V2_HEADER_LEN);
-    if (!yuitag_crypto_aes_ctr_iv(iv, cipherData + V2_HEADER_LEN, v2Len, plainOut)) {
+    if (!yuitag_crypto_aes_ctr_iv(iv, cipherData + V2_HEADER_LEN, plainLen, plainOut)) {
         return STATUS_AES_DECRYPT_ERROR;
     }
 
-    uint8_t expectedCrc = yuitag_crypto_crc8(plainOut, v2Len - 1);
-    if (expectedCrc != plainOut[v2Len - 1]) {
-        return STATUS_CRC_ERROR;
-    }
-
-    if (outPlainLen) *outPlainLen = v2Len;
+    if (outPlainLen) *outPlainLen = plainLen;
     return STATUS_SUCCESS;
 }
 
@@ -327,7 +337,7 @@ uint8_t yuitag_device_decrypt_validate(YuiTagDevice *dev,
         memset(plain, 0, sizeof(plain));
         return status;
     }
-    if (plainLen < FRAME_MIN_LEN) {
+    if (plainLen < FRAME_PLAIN_MIN_LEN) {
         platform_log("[VALIDATE] Too short: %d bytes", plainLen);
         memset(plain, 0, sizeof(plain));
         return STATUS_FAILED;
@@ -504,20 +514,22 @@ bool yuitag_device_bind_process_peer_key(YuiTagDevice *dev,
 }
 #endif
 
-bool yuitag_device_bind_verify(YuiTagDevice *dev, const uint8_t *cipherData, size_t len)
+bool yuitag_device_bind_verify(YuiTagDevice *dev, const uint8_t *cipherData, size_t len, uint8_t *outStatus)
 {
-    if (!dev->waitingVerify || dev->isBound) {
+    if (outStatus) *outStatus = STATUS_FAILED;
+    if (!dev || !dev->waitingVerify || dev->isBound) {
         return false;
     }
 
     platform_log("[VERIFY] Received verify data (%d bytes)", len);
 
-    if (len != (V2_HEADER_LEN + 2)) {
+    if (!cipherData || len != (V2_HEADER_LEN + 2 + V2_TAG_LEN)) {
         platform_log("[VERIFY] Invalid length: %d", len);
         dev->waitingVerify = false;
 #ifndef IS_SPARKS
         yuitag_crypto_ecdh_cleanup();
 #endif
+        yuitag_crypto_clear_aes_key();
         return false;
     }
 
@@ -526,7 +538,7 @@ bool yuitag_device_bind_verify(YuiTagDevice *dev, const uint8_t *cipherData, siz
     uint8_t reqSeq = 0;
     uint8_t status = decrypt_frame_v2(cipherData, len, plain, sizeof(plain), &plainLen, &reqSeq);
 
-    if (status == STATUS_SUCCESS && plainLen == 2 && plain[0] == CMD_BIND_VERIFY) {
+    if (status == STATUS_SUCCESS && plainLen == 2 && plain[0] == CMD_BIND_VERIFY && plain[1] == ACTION_CONFIRM) {
         dev->isBound = true;
         dev->waitingVerify = false;
         dev->lastHeartbeatMs = platform_millis();
@@ -541,10 +553,12 @@ bool yuitag_device_bind_verify(YuiTagDevice *dev, const uint8_t *cipherData, siz
 
         platform_log("[BIND] Verify OK -> BOUND");
         memset(plain, 0, sizeof(plain));
+        if (outStatus) *outStatus = STATUS_SUCCESS;
         return true;
     }
 
     platform_log("[BIND] Verify failed: status=0x%02X", status);
+    if (outStatus) *outStatus = (status != STATUS_SUCCESS) ? status : STATUS_FAILED;
     memset(plain, 0, sizeof(plain));
     dev->waitingVerify = false;
 #ifndef IS_SPARKS
@@ -623,6 +637,7 @@ void yuitag_device_persist_bind(YuiTagDevice *dev)
     uint8_t aesKey[AES_KEY_LEN];
     if (yuitag_crypto_get_aes_key(aesKey)) {
         platform_storage_save_bytes(NVM3_KEY_AES_KEY, aesKey, AES_KEY_LEN);
+        memset(aesKey, 0, sizeof(aesKey));
     }
     platform_storage_save_u16(NVM3_KEY_ADV_INTERVAL, dev->advInterval);
     platform_storage_save_bool(NVM3_KEY_IS_BOUND, true);
@@ -739,7 +754,7 @@ static uint8_t validate_single_param(const YuiTagDevice *dev, uint8_t cmdId, con
     }
 
     case CMD_FINDMY_PERIOD_CONFIG:
-        return (valLen >= 1) ? STATUS_SUCCESS : STATUS_FAILED;
+        return (valLen == 1 && val[0] <= 3) ? STATUS_SUCCESS : STATUS_FAILED;
 
     case CMD_FINDMY_TX_POWER_CONFIG: {
         if (valLen < 1) {
@@ -825,7 +840,7 @@ static uint8_t apply_single_param(YuiTagDevice *dev, uint8_t cmdId, const uint8_
         return STATUS_SUCCESS;
     }
     case CMD_FINDMY_PERIOD_CONFIG: {
-        uint8_t fakeFrame[3] = { CMD_FINDMY_PERIOD_CONFIG, val[0], 0 };
+        uint8_t fakeFrame[2] = { CMD_FINDMY_PERIOD_CONFIG, val[0] };
         if (yuitag_device_findmy_period_config(fakeFrame, sizeof(fakeFrame))) {
             dev->pendingParamSave = true;
             dev->pendingFindmyChange = true;
@@ -861,7 +876,7 @@ static uint8_t param_write_internal(YuiTagDevice *dev, const uint8_t *cipherData
         return STATUS_FAILED;
     }
 
-    // 静态缓冲区：避免 BT_RX 线程栈分配 208B
+    // 静态缓冲区：避免在 BT_RX 栈上分配大数组
     static uint8_t decBuf[PARAM_DECRYPT_BUF_MAX_LEN];
     size_t plainLen = 0;
     uint8_t reqSeq = 0;
@@ -873,7 +888,7 @@ static uint8_t param_write_internal(YuiTagDevice *dev, const uint8_t *cipherData
         status = decStatus;
         goto cleanup;
     }
-    if (plainLen < FRAME_MIN_LEN) {
+    if (plainLen < FRAME_PLAIN_MIN_LEN) {
         goto cleanup;
     }
 
@@ -885,9 +900,9 @@ static uint8_t param_write_internal(YuiTagDevice *dev, const uint8_t *cipherData
     if (cmdId == CMD_FINDMY_KEYS_SYNC) {
         status = yuitag_device_handle_keys_sync(dev, decBuf, plainLen);
     } else if (cmdId == CMD_PARAM_BATCH_WRITE) {
-        // 批量参数写: [0x70, SubOp, Len, Val..., CRC8]
+        // 批量参数写: [0x70, SubOp, Len, Val...]
         size_t offset = 1;
-        size_t endOffset = plainLen - 1;
+        size_t endOffset = plainLen;
         size_t itemCount = 0;
         uint8_t preStatus = STATUS_SUCCESS;
 
@@ -929,7 +944,7 @@ static uint8_t param_write_internal(YuiTagDevice *dev, const uint8_t *cipherData
         }
         platform_log("[PARAM] Batch write (%d items) -> status=0x%02X", itemCount, status);
     } else {
-        status = apply_single_param(dev, cmdId, decBuf + 1, plainLen - 2);
+        status = apply_single_param(dev, cmdId, decBuf + 1, plainLen - 1);
     }
 
     platform_log("[PARAM] cmdId=0x%02X -> status=0x%02X", cmdId, status);
@@ -964,7 +979,7 @@ bool yuitag_device_is_keys_sync_active(void)
 
 uint8_t yuitag_device_handle_keys_sync(YuiTagDevice *dev, const uint8_t *decBuf, size_t len)
 {
-    if (!dev || !decBuf || len < 3) {
+    if (!dev || !decBuf || len < 2) {
         return STATUS_FAILED;
     }
 
@@ -972,7 +987,7 @@ uint8_t yuitag_device_handle_keys_sync(YuiTagDevice *dev, const uint8_t *decBuf,
 
     switch (subOp) {
     case SUB_OP_KEYS_START: {
-        if (len < 5) {
+        if (len < 4) {
             return STATUS_FAILED;
         }
         uint8_t total = decBuf[2];
@@ -1002,16 +1017,16 @@ uint8_t yuitag_device_handle_keys_sync(YuiTagDevice *dev, const uint8_t *decBuf,
             return STATUS_FAILED;
         }
 
-        if (len < (4 + FINDMY_KEY_LEN + 1)) {
+        if (len < (4 + FINDMY_KEY_LEN)) {
             platform_log("[KEYS_SYNC] DATA rejected: len=%d", len);
             return STATUS_FAILED;
         }
 
-        // 批量公钥: [0x66, 0x02, startIndex, keyCount, keys(N*28B), crc8]
+        // 批量公钥: [0x66, 0x02, startIndex, keyCount, keys(N*28B)]
         uint8_t startIndex = decBuf[2];
         uint8_t keyCount = decBuf[3];
         size_t keyDataOffset = 4;
-        if (keyCount == 0 || len != (4 + (size_t)keyCount * FINDMY_KEY_LEN + 1)) {
+        if (keyCount == 0 || len != (4 + (size_t)keyCount * FINDMY_KEY_LEN)) {
             platform_log("[KEYS_SYNC] DATA rejected: invalid batch len=%d count=%d", len, keyCount);
             return STATUS_FAILED;
         }
@@ -1036,7 +1051,7 @@ uint8_t yuitag_device_handle_keys_sync(YuiTagDevice *dev, const uint8_t *decBuf,
     }
 
     case SUB_OP_KEYS_FINISH: {
-        if (len < 5) {
+        if (len < 4) {
             return STATUS_FAILED;
         }
         uint8_t total = decBuf[2];
@@ -1084,7 +1099,7 @@ uint8_t yuitag_device_handle_keys_sync(YuiTagDevice *dev, const uint8_t *decBuf,
 
 bool yuitag_device_findmy_period_config(const uint8_t *decryptedPayload, size_t len)
 {
-    if (len < 3) return false;
+    if (len < 2) return false;
     uint8_t index = decryptedPayload[1];
     uint32_t seconds = yuitag_findmy_period_index_to_seconds(index);
     yuitag_findmy_set_period(seconds);
@@ -1095,7 +1110,7 @@ bool yuitag_device_findmy_period_config(const uint8_t *decryptedPayload, size_t 
 #ifndef IS_SPARKS
 uint8_t yuitag_device_findmy_handle_time_sync(const uint8_t *plain, size_t len)
 {
-    if (len < 6 || len > CMD_DECRYPT_BUF_MAX_LEN) {
+    if (len != 5) {
         return STATUS_FAILED;
     }
 
@@ -1207,19 +1222,23 @@ void yuitag_device_handle_cmd_write(YuiTagDevice *dev, const uint8_t *inData, si
         return;
     }
 
-    // 阶段 1: 绑定验证 (返回 1B BIND_VERIFY_OK/FAIL)
+    // 阶段 1: 绑定验证 (统一返回 2B [Seq, Status])
     if (dev->waitingVerify && yuitag_crypto_has_aes_key() && !dev->isBound) {
+        uint8_t reqSeq = (inLen >= 1) ? inData[0] : 0x00;
+        uint8_t verifyStatus = STATUS_FAILED;
         platform_log("[VERIFY] Received encrypted verify data (%d bytes)", inLen);
-        if (yuitag_device_bind_verify(dev, inData, inLen)) {
+        if (yuitag_device_bind_verify(dev, inData, inLen, &verifyStatus)) {
             resp->channel = YUITAG_NOTIFY_CMD;
-            resp->data[0] = BIND_VERIFY_OK;
-            resp->len = 1;
+            resp->data[0] = reqSeq;
+            resp->data[1] = STATUS_SUCCESS;
+            resp->len = 2;
             dev->pendingAdvRefresh = true;
             dev->pendingConnParamReset = true;
         } else {
             resp->channel = YUITAG_NOTIFY_CMD;
-            resp->data[0] = BIND_VERIFY_FAIL;
-            resp->len = 1;
+            resp->data[0] = reqSeq;
+            resp->data[1] = verifyStatus;
+            resp->len = 2;
             dev->pendingBindAbort = true;
         }
         return;
@@ -1229,7 +1248,7 @@ void yuitag_device_handle_cmd_write(YuiTagDevice *dev, const uint8_t *inData, si
     if (!dev->isBound) {
         platform_log("[CMD] Rejected: unbound");
         resp->channel = YUITAG_NOTIFY_CMD;
-        resp->data[0] = (inLen >= (V2_HEADER_LEN + 2)) ? inData[0] : 0x00;
+        resp->data[0] = (inLen >= 1) ? inData[0] : 0x00;
         resp->data[1] = STATUS_FAILED;
         resp->len = 2;
         return;
@@ -1242,7 +1261,7 @@ void yuitag_device_handle_cmd_write(YuiTagDevice *dev, const uint8_t *inData, si
     uint8_t cmdId = 0;
     uint8_t action = 0;
     uint8_t status = decrypt_frame_v2(inData, inLen, plain, sizeof(plain), &plainLen, &reqSeq);
-    if (status != STATUS_SUCCESS || plainLen < FRAME_MIN_LEN) {
+    if (status != STATUS_SUCCESS || plainLen < FRAME_PLAIN_MIN_LEN) {
         resp->channel = YUITAG_NOTIFY_CMD;
         resp->data[0] = reqSeq;
         resp->data[1] = (status != STATUS_SUCCESS) ? status : STATUS_FAILED;
@@ -1255,12 +1274,6 @@ void yuitag_device_handle_cmd_write(YuiTagDevice *dev, const uint8_t *inData, si
 
     cmdId  = plain[0];
     action = plain[1];
-
-    if (cmdId == CMD_BIND_VERIFY) {
-        resp->channel = YUITAG_NOTIFY_NONE;
-        resp->len = 0;
-        goto cleanup;
-    }
 
 #ifndef IS_SPARKS
     if (cmdId == CMD_FINDMY_TIME_SYNC) {
@@ -1278,24 +1291,34 @@ void yuitag_device_handle_cmd_write(YuiTagDevice *dev, const uint8_t *inData, si
 
     status = yuitag_device_dispatch_cmd(dev, cmdId, action);
 
+    if (cmdId == CMD_BATTERY && status == STATUS_SUCCESS) {
+        resp->channel = YUITAG_NOTIFY_CMD;
+        resp->data[0] = reqSeq;
+        resp->data[1] = STATUS_SUCCESS;
+        resp->data[2] = dev->batteryLevel;
+        resp->len = 3;
+        goto cleanup;
+    }
+
 #ifndef IS_SPARKS
     if (cmdId == CMD_FINDMY_STATUS && status == STATUS_SUCCESS) {
-        resp->channel = YUITAG_NOTIFY_PARAM;
-        resp->data[0] = CMD_FINDMY_STATUS;
-        resp->data[1] = yuitag_findmy_is_time_synced() ? 1 : 0;
+        resp->channel = YUITAG_NOTIFY_CMD;
+        resp->data[0] = reqSeq;
+        resp->data[1] = STATUS_SUCCESS;
+        resp->data[2] = yuitag_findmy_is_time_synced() ? 1 : 0;
         uint32_t curTime = yuitag_findmy_get_current_time();
         uint32_t curPeriod = yuitag_findmy_get_current_period();
-        resp->data[2] = (uint8_t)(curTime & 0xFF);
-        resp->data[3] = (uint8_t)((curTime >> 8) & 0xFF);
-        resp->data[4] = (uint8_t)((curTime >> 16) & 0xFF);
-        resp->data[5] = (uint8_t)((curTime >> 24) & 0xFF);
-        resp->data[6] = (uint8_t)(curPeriod & 0xFF);
-        resp->data[7] = (uint8_t)((curPeriod >> 8) & 0xFF);
-        resp->data[8] = (uint8_t)((curPeriod >> 16) & 0xFF);
-        resp->data[9] = (uint8_t)((curPeriod >> 24) & 0xFF);
-        resp->len = 10;
-        platform_log("[FINDMY] Status sent: synced=%d time=%lu period=%lu",
-                     resp->data[1], curTime, curPeriod);
+        resp->data[3] = (uint8_t)(curTime & 0xFF);
+        resp->data[4] = (uint8_t)((curTime >> 8) & 0xFF);
+        resp->data[5] = (uint8_t)((curTime >> 16) & 0xFF);
+        resp->data[6] = (uint8_t)((curTime >> 24) & 0xFF);
+        resp->data[7] = (uint8_t)(curPeriod & 0xFF);
+        resp->data[8] = (uint8_t)((curPeriod >> 8) & 0xFF);
+        resp->data[9] = (uint8_t)((curPeriod >> 16) & 0xFF);
+        resp->data[10] = (uint8_t)((curPeriod >> 24) & 0xFF);
+        resp->len = 11;
+        platform_log("[FINDMY] Status sent: seq=0x%02X synced=%d time=%lu period=%lu",
+                     reqSeq, resp->data[2], curTime, curPeriod);
         goto cleanup;
     }
 #endif
@@ -1331,7 +1354,7 @@ void yuitag_device_handle_param_write(YuiTagDevice *dev, const uint8_t *inData, 
     if (!dev->isBound) {
         platform_log("[PARAM] Rejected: unbound");
         resp->channel = YUITAG_NOTIFY_PARAM;
-        resp->data[0] = (inLen >= (V2_HEADER_LEN + 2)) ? inData[0] : 0x00;
+        resp->data[0] = (inLen >= 1) ? inData[0] : 0x00;
         resp->data[1] = STATUS_FAILED;
         resp->len = 2;
         return;

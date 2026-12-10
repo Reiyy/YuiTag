@@ -94,7 +94,7 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
 
     // 仅在载荷或连接属性改变时更新广播数据，避免无效重设
     if (!s_adv_data_set || connectable != s_adv_connectable) {
-        // 主广播包字段段 (flags + 厂商数据 + [绑定后]电量 + [debug]诊断)
+        // 主广播包字段段 (flags + 厂商数据 + [debug]诊断)
         uint8_t adStorage[32];
         yuitag_adv_seg_t adSegs[4];
         size_t adSegCount = yuitag_adv_build(dev, adSegs, 4,
@@ -251,6 +251,8 @@ static void handle_bind_channel_write(YuiTagDevice *dev,
     if (pubKeyLen > (size_t)(s_mtu - 3)) {
         platform_log("[BIND] MTU too small for pubkey (%d bytes, MTU=%u)",
                      pubKeyLen, s_mtu);
+        uint8_t fail = STATUS_FAILED;
+        send_notify(gattdb_bind_channel, &fail, 1);
         dev->pendingBindAbort = true;
         app_proceed();
         return;

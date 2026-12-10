@@ -32,7 +32,7 @@ typedef struct {
     uint8_t        len;
 } yuitag_adv_seg_t;
 
-// 构造主广播包字段段序列 (flags + 厂商数据 + [绑定后]电量 + [debug]诊断)
+// 构造主广播包字段段序列 (flags + 厂商数据[含6B完整UID/状态/电量] + [debug]诊断)
 // 载荷写入调用方提供的 storage, 返回段数量; segs 指针仅在 storage 生命周期内有效
 // 建议: segs 容量 >= 4, storage >= 32 字节
 size_t yuitag_adv_build(const YuiTagDevice *dev,

@@ -19,7 +19,7 @@ size_t yuitag_adv_build(const YuiTagDevice *dev,
                         yuitag_adv_seg_t *segs, size_t maxSegs,
                         uint8_t *storage, size_t storageSize)
 {
-    if (!dev || !segs || !storage || maxSegs < 3) {
+    if (!dev || !segs || !storage || maxSegs < 2) {
         return 0;
     }
 
@@ -37,8 +37,8 @@ size_t yuitag_adv_build(const YuiTagDevice *dev,
     pos += 1;
     count++;
 
-    // ---- 厂商数据 (6B): [CompanyID(2)][0x02(1)][ShortUID(2)][StateFlags(1)] ----
-    size_t mfrLen = 6;
+    // ---- 厂商数据 (11B): [CompanyID(2)][0x02(1)][FullUID(6)][StateFlags(1)][Battery(1)] ----
+    size_t mfrLen = YUITAG_ADV_MFR_LEN;
     if (pos + mfrLen > storageSize) {
         return 0;
     }
@@ -59,29 +59,14 @@ size_t yuitag_adv_build(const YuiTagDevice *dev,
     storage[pos + 0] = YUITAG_COMPANY_ID & 0xFF;
     storage[pos + 1] = (YUITAG_COMPANY_ID >> 8) & 0xFF;
     storage[pos + 2] = YUITAG_ADV_MFR_VERSION;
-    storage[pos + 3] = dev->shortUid[0];
-    storage[pos + 4] = dev->shortUid[1];
-    storage[pos + 5] = stateFlags;
+    memcpy(&storage[pos + 3], dev->uid, UID_LEN);
+    storage[pos + 9] = stateFlags;
+    storage[pos + 10] = dev->isBound ? dev->batteryLevel : YUITAG_ADV_BATTERY_UNAVAILABLE;
     segs[count].type = YUITAG_ADV_TYPE_MFR;
     segs[count].data = &storage[pos];
     segs[count].len  = (uint8_t)mfrLen;
     pos += mfrLen;
     count++;
-
-    // ---- 电量服务数据 (仅已绑定状态广播, UUID 0x180F) ----
-    if (dev->isBound) {
-        if (pos + 3 > storageSize) {
-            return 0;
-        }
-        storage[pos + 0] = UUID16_BATT & 0xFF;
-        storage[pos + 1] = (UUID16_BATT >> 8) & 0xFF;
-        storage[pos + 2] = dev->batteryLevel;
-        segs[count].type = YUITAG_ADV_TYPE_SVC16;
-        segs[count].data = &storage[pos];
-        segs[count].len  = 3;
-        pos += 3;
-        count++;
-    }
 
 #ifdef YUITAG_FINDMY_DEBUG
     // ---- 诊断服务数据 (UUID 0xFFF0, 仅 debug 构建) ----

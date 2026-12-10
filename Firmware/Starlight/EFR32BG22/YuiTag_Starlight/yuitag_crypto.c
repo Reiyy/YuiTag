@@ -34,6 +34,64 @@ bool platform_crypto_sha256(const uint8_t *in, size_t len, uint8_t out[32])
     return (status == PSA_SUCCESS && hashLen == 32);
 }
 
+bool platform_crypto_hmac_sha256(const uint8_t key[16], const uint8_t *in, size_t len, uint8_t out[32])
+{
+    uint8_t pad[64];
+    uint8_t inner[32];
+    size_t hashLen = 0;
+    psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
+
+    for (size_t i = 0; i < 16; i++) {
+        pad[i] = key[i] ^ 0x36U;
+    }
+    memset(pad + 16, 0x36, sizeof(pad) - 16);
+
+    psa_status_t status = psa_hash_setup(&op, PSA_ALG_SHA_256);
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_update(&op, pad, sizeof(pad));
+    }
+    if (status == PSA_SUCCESS && len > 0 && in != NULL) {
+        status = psa_hash_update(&op, in, len);
+    }
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_finish(&op, inner, sizeof(inner), &hashLen);
+    }
+    if (status != PSA_SUCCESS || hashLen != sizeof(inner)) {
+        psa_hash_abort(&op);
+        mbedtls_platform_zeroize(pad, sizeof(pad));
+        mbedtls_platform_zeroize(inner, sizeof(inner));
+        return false;
+    }
+
+    for (size_t i = 0; i < 16; i++) {
+        pad[i] = key[i] ^ 0x5CU;
+    }
+    memset(pad + 16, 0x5C, sizeof(pad) - 16);
+
+    psa_hash_operation_t op2 = PSA_HASH_OPERATION_INIT;
+    hashLen = 0;
+    status = psa_hash_setup(&op2, PSA_ALG_SHA_256);
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_update(&op2, pad, sizeof(pad));
+    }
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_update(&op2, inner, sizeof(inner));
+    }
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_finish(&op2, out, 32, &hashLen);
+    }
+    if (status != PSA_SUCCESS || hashLen != 32) {
+        psa_hash_abort(&op2);
+        mbedtls_platform_zeroize(pad, sizeof(pad));
+        mbedtls_platform_zeroize(inner, sizeof(inner));
+        return false;
+    }
+
+    mbedtls_platform_zeroize(pad, sizeof(pad));
+    mbedtls_platform_zeroize(inner, sizeof(inner));
+    return true;
+}
+
 // ============================================================
 // AES-128-CTR
 // ============================================================

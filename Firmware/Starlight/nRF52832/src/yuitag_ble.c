@@ -174,6 +174,8 @@ static void bind_crypto_work_handler(struct k_work *work)
     if (pubKeyLen > (size_t)(bt_gatt_get_mtu(g_conn) - 3)) {
         platform_log("[BIND] MTU too small for pubkey (%d bytes, MTU=%u)",
                      pubKeyLen, bt_gatt_get_mtu(g_conn));
+        uint8_t fail = STATUS_FAILED;
+        notify_by_uuid(YUITAG_UUID_BIND, &fail, 1);
         g_dev->pendingBindAbort = true;
         app_proceed();
         return;
@@ -420,7 +422,7 @@ static void set_adv_tx_power(int8_t power_dbm)
 /* 字段布局由 YuiTagCore yuitag_adv 统一构造, 此处仅映射至 Zephyr bt_data */
 static void start_advertising(YuiTagDevice *dev, bool connectable)
 {
-    /* 主广播包字段段 (flags + 厂商数据 + [绑定后]电量 + [debug]诊断) */
+    /* 主广播包字段段 (flags + 厂商数据 + [debug]诊断) */
     uint8_t adStorage[32];
     yuitag_adv_seg_t adSegs[4];
     size_t adSegCount = yuitag_adv_build(dev, adSegs, ARRAY_SIZE(adSegs),

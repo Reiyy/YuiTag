@@ -92,7 +92,7 @@ bool yuitag_device_bind_process_peer_key(YuiTagDevice *dev,
                                           const uint8_t *peerPubKey, size_t peerKeyLen,
                                           uint8_t *tagPubKeyOut, size_t *pubKeyLenOut);
 #endif
-bool yuitag_device_bind_verify(YuiTagDevice *dev, const uint8_t *cipherData, size_t len);
+bool yuitag_device_bind_verify(YuiTagDevice *dev, const uint8_t *cipherData, size_t len, uint8_t *outStatus);
 void yuitag_device_clear_binding(YuiTagDevice *dev);
 void yuitag_device_abort_bind(YuiTagDevice *dev);
 void yuitag_device_persist_bind(YuiTagDevice *dev);

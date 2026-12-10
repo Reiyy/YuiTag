@@ -174,6 +174,7 @@ static ssize_t write_bind(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     }
 
     notify_by_uuid(YUITAG_UUID_BIND, aesKey, AES_KEY_LEN);
+    memset(aesKey, 0, sizeof(aesKey));
     platform_log("[BIND] Sent AES key (%d bytes)", AES_KEY_LEN);
     return len;
 }
@@ -357,7 +358,7 @@ static void set_adv_tx_power(int8_t power_dbm)
 // 组装广播包与扫描响应包并启动广播 (字段布局由 YuiTagCore yuitag_adv 统一构造)
 static void start_advertising(YuiTagDevice *dev, bool connectable)
 {
-    // 主广播包字段段 (flags + 厂商数据 + [绑定后]电量 + [debug]诊断)
+    // 主广播包字段段 (flags + 厂商数据 + [debug]诊断)
     uint8_t adStorage[32];
     yuitag_adv_seg_t adSegs[4];
     size_t adSegCount = yuitag_adv_build(dev, adSegs, ARRAY_SIZE(adSegs),

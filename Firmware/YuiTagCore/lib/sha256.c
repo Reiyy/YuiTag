@@ -43,7 +43,7 @@ static void sha256_init(sha256_ctx_t *ctx)
 
 static void sha256_transform(sha256_ctx_t *ctx)
 {
-    uint32_t W[64], a, b, c, d, e, f, g, h, t1, t2;
+    uint32_t W[16], a, b, c, d, e, f, g, h, t1, t2;
 
     for (int i = 0; i < 16; i++) {
         W[i] = ((uint32_t)ctx->buf[i * 4] << 24)
@@ -51,15 +51,20 @@ static void sha256_transform(sha256_ctx_t *ctx)
              | ((uint32_t)ctx->buf[i * 4 + 2] << 8)
              | ((uint32_t)ctx->buf[i * 4 + 3]);
     }
-    for (int i = 16; i < 64; i++) {
-        W[i] = SIG1(W[i - 2]) + W[i - 7] + SIG0(W[i - 15]) + W[i - 16];
-    }
 
     a = ctx->state[0]; b = ctx->state[1]; c = ctx->state[2]; d = ctx->state[3];
     e = ctx->state[4]; f = ctx->state[5]; g = ctx->state[6]; h = ctx->state[7];
 
     for (int i = 0; i < 64; i++) {
-        t1 = h + EP1(e) + CH(e, f, g) + K[i] + W[i];
+        uint32_t wi;
+        if (i < 16) {
+            wi = W[i];
+        } else {
+            wi = SIG1(W[(i - 2) & 15]) + W[(i - 7) & 15]
+               + SIG0(W[(i - 15) & 15]) + W[i & 15];
+            W[i & 15] = wi;
+        }
+        t1 = h + EP1(e) + CH(e, f, g) + K[i] + wi;
         t2 = EP0(a) + MAJ(a, b, c);
         h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
     }
@@ -129,4 +134,35 @@ void sha256(const uint8_t *data, size_t len, uint8_t hash[SHA256_HASH_LEN])
     sha256_init(&ctx);
     sha256_update(&ctx, data, len);
     sha256_final(&ctx, hash);
+}
+
+void hmac_sha256_key16(const uint8_t key[16], const uint8_t *data, size_t len, uint8_t out[SHA256_HASH_LEN])
+{
+    uint8_t inner[SHA256_HASH_LEN];
+    sha256_ctx_t ctx;
+
+    sha256_init(&ctx);
+    for (size_t i = 0; i < 16; i++) {
+        ctx.buf[i] = key[i] ^ 0x36U;
+    }
+    memset(ctx.buf + 16, 0x36, SHA256_BLOCK_SIZE - 16);
+    ctx.count = SHA256_BLOCK_SIZE;
+    sha256_transform(&ctx);
+    if (len > 0 && data != NULL) {
+        sha256_update(&ctx, data, len);
+    }
+    sha256_final(&ctx, inner);
+
+    sha256_init(&ctx);
+    for (size_t i = 0; i < 16; i++) {
+        ctx.buf[i] = key[i] ^ 0x5CU;
+    }
+    memset(ctx.buf + 16, 0x5C, SHA256_BLOCK_SIZE - 16);
+    ctx.count = SHA256_BLOCK_SIZE;
+    sha256_transform(&ctx);
+    sha256_update(&ctx, inner, SHA256_HASH_LEN);
+    sha256_final(&ctx, out);
+
+    memset(inner, 0, sizeof(inner));
+    memset(&ctx, 0, sizeof(ctx));
 }
