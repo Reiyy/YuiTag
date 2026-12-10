@@ -72,4 +72,16 @@ class OneShotTest {
         val result = oneShot.await()
         assertEquals(99, result)
     }
+
+    @Test
+    fun testFifoQueuePreservesMultipleBufferedSignals() = runBlocking {
+        val oneShot = BleGattClient.OneShot<Int>(defaultTimeoutMs = 1000L)
+        oneShot.signal(1)
+        oneShot.signal(2)
+        oneShot.signal(3)
+
+        assertEquals(1, oneShot.await())
+        assertEquals(2, oneShot.await())
+        assertEquals(3, oneShot.await())
+    }
 }

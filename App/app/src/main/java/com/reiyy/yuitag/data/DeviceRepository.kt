@@ -794,9 +794,9 @@ class DeviceRepository(
         repositoryScope.launch {
             try {
                 if (wasRingActive) {
-                    session.sendRingAwait(false, timeoutMs = 800L)
+                    session.sendRingAwait(false, timeoutMs = 2000L)
                 }
-                session.sendFindModeAwait(false, timeoutMs = 1200L)
+                session.sendFindModeAwait(false, timeoutMs = 2500L)
                 FileLog.i("DeviceRepo", "查找模式关闭指令已确认发送: uid=$uid")
             } catch (e: Exception) {
                 FileLog.w("DeviceRepo", "退出查找模式指令发送异常: ${e.message}")

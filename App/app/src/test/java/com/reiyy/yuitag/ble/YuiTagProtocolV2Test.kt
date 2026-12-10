@@ -3,6 +3,8 @@ package com.reiyy.yuitag.ble
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import javax.crypto.Cipher
@@ -10,57 +12,100 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * V2 蓝牙协议帧加解密与通知解析单元测试（纯 JVM 运行）
+ * V2 蓝牙协议帧加解密、HMAC-SHA256 认证、6B UID 广播与统一通知解析单元测试
  */
 class YuiTagProtocolV2Test {
 
     private val testAesKey = ByteArray(16) { (it + 0x10).toByte() }
 
-    private fun decryptV2Frame(frame: ByteArray, aesKey: ByteArray = testAesKey): ByteArray {
-        assertTrue("V2 frame too short: ${frame.size}", frame.size >= YuiTagProtocol.V2_HEADER_LEN + 2)
+    private fun decryptAndVerifyV2Frame(frame: ByteArray, aesKey: ByteArray = testAesKey): ByteArray {
+        assertTrue(
+            "V2 frame too short: ${frame.size}",
+            frame.size >= YuiTagProtocol.V2_OVERHEAD_LEN + YuiTagProtocol.FRAME_PLAIN_MIN_LEN
+        )
+        val authLen = frame.size - YuiTagProtocol.V2_TAG_LEN
+        val expectedTag = CryptoUtils.hmacSha256Tag4(aesKey, frame, 0, authLen)
+        val actualTag = frame.copyOfRange(authLen, frame.size)
+        assertArrayEquals("HMAC tag mismatch", expectedTag, actualTag)
+
         val iv = ByteArray(16)
         System.arraycopy(frame, 0, iv, 0, YuiTagProtocol.V2_HEADER_LEN)
         val cipher = Cipher.getInstance("AES/CTR/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), IvParameterSpec(iv))
-        return cipher.doFinal(frame, YuiTagProtocol.V2_HEADER_LEN, frame.size - YuiTagProtocol.V2_HEADER_LEN)
-    }
-
-    private fun assertValidCrc(plaintext: ByteArray) {
-        val expected = CryptoUtils.crc8(plaintext, 0, plaintext.size - 1)
-        assertEquals(expected, plaintext.last())
+        return cipher.doFinal(frame, YuiTagProtocol.V2_HEADER_LEN, authLen - YuiTagProtocol.V2_HEADER_LEN)
     }
 
     @Test
-    fun encryptFrameV2_prependsSeqAndSaltAndRoundTrips() {
+    fun encryptFrameV2WithSalt_matchesFirmwareCCoreTestVector() {
         val seq = 0x5A.toByte()
-        val payload = byteArrayOf(YuiTagProtocol.CMD_ID_RING, YuiTagProtocol.CMD_ACTION_ON, 0x00)
-        payload[2] = CryptoUtils.crc8(payload, 0, 2)
+        val salt = byteArrayOf(0xA1.toByte(), 0xB2.toByte(), 0xC3.toByte())
+        val payload = byteArrayOf(YuiTagProtocol.CMD_ID_RING, YuiTagProtocol.CMD_ACTION_ON)
 
-        val frame = CryptoUtils.encryptFrameV2(payload, testAesKey, seq)
+        val frame = CryptoUtils.encryptFrameV2WithSalt(payload, testAesKey, seq, salt)
 
-        assertEquals(YuiTagProtocol.V2_HEADER_LEN + payload.size, frame.size)
-        assertEquals(seq, frame[0])
-        val decrypted = decryptV2Frame(frame)
-        assertArrayEquals(payload, decrypted)
-        assertValidCrc(decrypted)
+        // 与固件 YuiTagCore 一致的跨端标准测试向量
+        val expectedWire = byteArrayOf(
+            0x5A.toByte(), 0xA1.toByte(), 0xB2.toByte(), 0xC3.toByte(),
+            0x50.toByte(), 0x6C.toByte(),
+            0x28.toByte(), 0x8F.toByte(), 0xF0.toByte(), 0x2E.toByte()
+        )
+        assertArrayEquals(expectedWire, frame)
+        assertArrayEquals(payload, decryptAndVerifyV2Frame(frame))
     }
 
     @Test
-    fun buildOtaAuthFrame_usesV2HeaderAndExecAction() {
-        val seq = 0x7E.toByte()
-        val frame = CryptoUtils.buildOtaAuthFrame(testAesKey, seq)
+    fun encryptFrameV2_rejectsTamperedCiphertext() {
+        val frame = CryptoUtils.buildOtaAuthFrame(testAesKey, 0x10.toByte())
+        val tampered = frame.copyOf()
+        tampered[4] = (tampered[4].toInt() xor 0x01).toByte()
 
-        assertEquals(7, frame.size)
-        assertEquals(seq, frame[0])
-        val decrypted = decryptV2Frame(frame)
-        assertEquals(3, decrypted.size)
-        assertEquals(YuiTagProtocol.CMD_OTA_AUTH, decrypted[0])
-        assertEquals(YuiTagProtocol.CMD_ACTION_EXEC, decrypted[1])
-        assertValidCrc(decrypted)
+        val authLen = tampered.size - YuiTagProtocol.V2_TAG_LEN
+        val calcTag = CryptoUtils.hmacSha256Tag4(testAesKey, tampered, 0, authLen)
+        val actualTag = tampered.copyOfRange(authLen, tampered.size)
+        assertFalse(calcTag.contentEquals(actualTag))
     }
 
     @Test
-    fun buildKeysSyncBatchDataFrame_singleKeyUsesUnified37ByteFormat() {
+    fun buildBindVerifyAndOtaAndBatteryFrames_useV2Overhead() {
+        val verify = CryptoUtils.buildBindVerifyFrame(testAesKey, 0x01)
+        assertEquals(10, verify.size)
+        assertArrayEquals(
+            byteArrayOf(YuiTagProtocol.CMD_BIND_VERIFY, YuiTagProtocol.CMD_ACTION_EXEC),
+            decryptAndVerifyV2Frame(verify)
+        )
+
+        val ota = CryptoUtils.buildOtaAuthFrame(testAesKey, 0x7E)
+        assertEquals(10, ota.size)
+        assertArrayEquals(
+            byteArrayOf(YuiTagProtocol.CMD_OTA_AUTH, YuiTagProtocol.CMD_ACTION_EXEC),
+            decryptAndVerifyV2Frame(ota)
+        )
+
+        val batt = CryptoUtils.buildBatteryRequestFrame(testAesKey, 0x12)
+        assertEquals(10, batt.size)
+        assertArrayEquals(
+            byteArrayOf(YuiTagProtocol.CMD_BATTERY, YuiTagProtocol.CMD_ACTION_ON),
+            decryptAndVerifyV2Frame(batt)
+        )
+    }
+
+    @Test
+    fun buildFindMyTimeSyncFrame_encodesFiveBytePlaintext() {
+        val ts = 1767229200L
+        val frame = CryptoUtils.buildFindMyTimeSyncFrame(ts, testAesKey, 0x20)
+        assertEquals(13, frame.size)
+        val dec = decryptAndVerifyV2Frame(frame)
+        assertEquals(5, dec.size)
+        assertEquals(YuiTagProtocol.CMD_FINDMY_TIME_SYNC, dec[0])
+        val decodedTs = ((dec[1].toLong() and 0xFF) or
+            ((dec[2].toLong() and 0xFF) shl 8) or
+            ((dec[3].toLong() and 0xFF) shl 16) or
+            ((dec[4].toLong() and 0xFF) shl 24))
+        assertEquals(ts, decodedTs)
+    }
+
+    @Test
+    fun buildKeysSyncBatchDataFrame_singleKeyUses40ByteFormat() {
         val seq = 0x03.toByte()
         val key0 = ByteArray(28) { (it + 1).toByte() }
         val frame = CryptoUtils.buildKeysSyncBatchDataFrame(
@@ -70,18 +115,17 @@ class YuiTagProtocolV2Test {
             seq = seq
         )
 
-        // 4B 帧头 + 4B 指令头 + 28B 公钥 + 1B CRC = 37B
-        assertEquals(37, frame.size)
+        // 4B 帧头 + 4B 子指令 + 28B 密钥 + 4B HMAC = 40B
+        assertEquals(40, frame.size)
         assertEquals(seq, frame[0])
 
-        val decrypted = decryptV2Frame(frame)
-        assertEquals(33, decrypted.size)
+        val decrypted = decryptAndVerifyV2Frame(frame)
+        assertEquals(32, decrypted.size)
         assertEquals(YuiTagProtocol.CMD_FINDMY_KEYS_SYNC, decrypted[0])
         assertEquals(YuiTagProtocol.SUB_OP_KEYS_DATA, decrypted[1])
         assertEquals(5.toByte(), decrypted[2])
         assertEquals(1.toByte(), decrypted[3])
         assertArrayEquals(key0, decrypted.copyOfRange(4, 32))
-        assertValidCrc(decrypted)
     }
 
     @Test
@@ -97,12 +141,12 @@ class YuiTagProtocolV2Test {
             seq = seq
         )
 
-        // 4B 帧头 + (4 + 4*28 + 1) = 121B <= 128B (MTU 131 - 3)
-        assertEquals(121, frame.size)
+        // 4B 帧头 + (4 + 4*28) + 4B HMAC = 124B <= 128B (MTU 131 - 3)
+        assertEquals(124, frame.size)
         assertTrue(frame.size <= 128)
 
-        val decrypted = decryptV2Frame(frame)
-        assertEquals(117, decrypted.size)
+        val decrypted = decryptAndVerifyV2Frame(frame)
+        assertEquals(116, decrypted.size)
         assertEquals(YuiTagProtocol.CMD_FINDMY_KEYS_SYNC, decrypted[0])
         assertEquals(YuiTagProtocol.SUB_OP_KEYS_DATA, decrypted[1])
         assertEquals(8.toByte(), decrypted[2])
@@ -111,7 +155,6 @@ class YuiTagProtocolV2Test {
             val start = 4 + i * 28
             assertArrayEquals(keys[i], decrypted.copyOfRange(start, start + 28))
         }
-        assertValidCrc(decrypted)
     }
 
     @Test(expected = IllegalArgumentException::class)
@@ -125,7 +168,7 @@ class YuiTagProtocolV2Test {
     }
 
     @Test
-    fun buildBatchParamWriteFrame_encodesTlvItemsAndCrc() {
+    fun buildBatchParamWriteFrame_encodesTlvItemsWithoutCrc() {
         val seq = 0x42.toByte()
         val items = listOf(
             YuiTagProtocol.CMD_INTERVAL_CONFIG to byteArrayOf(0xDC.toByte(), 0x05),
@@ -133,9 +176,9 @@ class YuiTagProtocolV2Test {
         )
         val frame = CryptoUtils.buildBatchParamWriteFrame(items, testAesKey, seq)
 
-        val decrypted = decryptV2Frame(frame)
-        // [0x70][0x54, 0x02, 0xDC, 0x05][0x58, 0x01, 0x04][CRC]
-        assertEquals(9, decrypted.size)
+        val decrypted = decryptAndVerifyV2Frame(frame)
+        // [0x70][0x54, 0x02, 0xDC, 0x05][0x58, 0x01, 0x04]
+        assertEquals(8, decrypted.size)
         assertEquals(YuiTagProtocol.CMD_PARAM_BATCH_WRITE, decrypted[0])
         assertEquals(YuiTagProtocol.CMD_INTERVAL_CONFIG, decrypted[1])
         assertEquals(2.toByte(), decrypted[2])
@@ -144,12 +187,47 @@ class YuiTagProtocolV2Test {
         assertEquals(YuiTagProtocol.CMD_TX_POWER_CONFIG, decrypted[5])
         assertEquals(1.toByte(), decrypted[6])
         assertEquals(0x04.toByte(), decrypted[7])
-        assertValidCrc(decrypted)
     }
 
     @Test
-    fun notificationParsers_enforceV2TwoByteFormat() {
+    fun parseManufacturerDataBytes_parsesFullUidFlagsAndInlineBattery() {
+        val boundBytes = byteArrayOf(
+            0x02,
+            0xA1.toByte(), 0xB2.toByte(), 0xC3.toByte(), 0xD4.toByte(), 0xE5.toByte(), 0xF6.toByte(),
+            0x07, // BOUND | HAS_ECDH | TIME_SYNCED
+            87
+        )
+        val bound = YuiTagProtocol.parseManufacturerDataBytes(boundBytes)
+        assertNotNull(bound)
+        assertEquals(2, bound!!.version)
+        assertEquals("A1B2C3D4E5F6", bound.uid)
+        assertEquals("A1B2", bound.shortUid)
+        assertTrue(bound.isBound)
+        assertEquals(true, bound.hasEcdh)
+        assertEquals(true, bound.timeSynced)
+        assertEquals(87, bound.battery)
+
+        val unboundBytes = byteArrayOf(
+            0x02,
+            0x12, 0x34, 0x56, 0x78, 0x9A.toByte(), 0xBC.toByte(),
+            0x02,
+            0xFF.toByte()
+        )
+        val unbound = YuiTagProtocol.parseManufacturerDataBytes(unboundBytes)
+        assertNotNull(unbound)
+        assertFalse(unbound!!.isBound)
+        assertNull(unbound.battery)
+
+        assertNull(YuiTagProtocol.parseManufacturerDataBytes(byteArrayOf(0x02, 0x11, 0x22, 0x00)))
+        assertTrue(YuiTagProtocol.uidMatches("A1B2C3D4E5F6", "a1b2c3d4e5f6"))
+        assertTrue(YuiTagProtocol.uidMatches("A1B2", "A1B2C3D4E5F6"))
+        assertFalse(YuiTagProtocol.uidMatches("A1B2C3D4E5F6", "A1B2C3D4E5F7"))
+    }
+
+    @Test
+    fun notificationParsers_handleUnifiedEnvelopeAndFindMyStatus() {
         assertTrue(YuiTagProtocol.isNotificationSuccess(byteArrayOf(0x12, 0x0A)))
+        assertTrue(YuiTagProtocol.isNotificationSuccess(byteArrayOf(0x12, 0x0A, 87)))
         assertFalse(YuiTagProtocol.isNotificationSuccess(byteArrayOf(0x0A)))
         assertFalse(YuiTagProtocol.isNotificationSuccess(byteArrayOf(0x12, 0x0B)))
 
@@ -157,17 +235,39 @@ class YuiTagProtocolV2Test {
         assertEquals(-1, YuiTagProtocol.extractSeq(byteArrayOf(0x0A)))
 
         assertEquals(
-            YuiTagProtocol.STATUS_AES_DECRYPT_ERROR,
-            YuiTagProtocol.extractStatus(byteArrayOf(0x05, 0x0C))
+            YuiTagProtocol.STATUS_AUTH_ERROR,
+            YuiTagProtocol.extractStatus(byteArrayOf(0x05, 0x0D))
         )
         assertEquals(
             YuiTagProtocol.STATUS_UNKNOWN,
             YuiTagProtocol.extractStatus(byteArrayOf(0x0A))
         )
+        assertArrayEquals(
+            byteArrayOf(87),
+            YuiTagProtocol.extractPayload(byteArrayOf(0x12, 0x0A, 87))
+        )
 
-        assertEquals(YuiTagProtocol.BIND_VERIFY_OK, YuiTagProtocol.extractBindVerifyStatus(byteArrayOf(0x01)))
-        assertEquals(YuiTagProtocol.BIND_VERIFY_FAIL, YuiTagProtocol.extractBindVerifyStatus(byteArrayOf(0x00)))
-        assertEquals(YuiTagProtocol.STATUS_SUCCESS, YuiTagProtocol.extractBindVerifyStatus(byteArrayOf(0x07, 0x0A)))
-        assertEquals(YuiTagProtocol.STATUS_UNKNOWN, YuiTagProtocol.extractBindVerifyStatus(byteArrayOf()))
+        val ts = 1767229200L
+        val period = 490897L
+        val statusPacket = byteArrayOf(
+            0x21,
+            YuiTagProtocol.STATUS_SUCCESS.toByte(),
+            0x01,
+            (ts and 0xFF).toByte(),
+            ((ts shr 8) and 0xFF).toByte(),
+            ((ts shr 16) and 0xFF).toByte(),
+            ((ts shr 24) and 0xFF).toByte(),
+            (period and 0xFF).toByte(),
+            ((period shr 8) and 0xFF).toByte(),
+            ((period shr 16) and 0xFF).toByte(),
+            ((period shr 24) and 0xFF).toByte()
+        )
+        val parsed = CryptoUtils.parseFindMyStatusResponse(statusPacket)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.timeSynced)
+        assertEquals(ts, parsed.currentTime)
+        assertEquals(period, parsed.currentPeriod)
+
+        assertNull(CryptoUtils.parseFindMyStatusResponse(byteArrayOf(0x21, YuiTagProtocol.STATUS_FAILED.toByte())))
     }
 }

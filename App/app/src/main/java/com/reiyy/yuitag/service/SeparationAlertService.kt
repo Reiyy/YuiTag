@@ -523,13 +523,14 @@ class SeparationAlertService : Service() {
 
         val record = result.scanRecord ?: return
         val parsed = YuiTagProtocol.parseManufacturerData(record)
-        val shortUid = parsed?.shortUid?.uppercase()
-            ?: result.device.name?.let { YuiTagProtocol.extractShortUidFromName(it) }?.uppercase()
-            ?: return
+        val targetUid = parsed?.uid?.uppercase() ?: run {
+            val shortUid = result.device.name?.let { YuiTagProtocol.extractShortUidFromName(it) } ?: return
+            monitoredTags.keys.singleOrNull { YuiTagProtocol.uidMatches(shortUid, it) } ?: return
+        }
 
-        repository.saveBluetoothDevice(shortUid, result.device)
+        repository.saveBluetoothDevice(targetUid, result.device)
 
-        val state = monitoredTags[shortUid] ?: return
+        val state = monitoredTags[targetUid] ?: return
         state.lastSeenMs = now
 
         val rssi = result.rssi
@@ -805,17 +806,23 @@ class SeparationAlertService : Service() {
                 return true
             }
 
+            val boundDevice = repository.getDevice(uid)
+            val knownMac = boundDevice?.macAddress
             val connectedDevices = bm.getConnectedDevices(BluetoothProfile.GATT)
             for (dev in connectedDevices) {
-                val boundDevice = repository.getDevice(uid)
-                val knownMac = boundDevice?.macAddress
-                if (!knownMac.isNullOrEmpty() && dev.address.equals(knownMac, ignoreCase = true)) {
-                    return true
+                if (!knownMac.isNullOrEmpty()) {
+                    if (dev.address.equals(knownMac, ignoreCase = true)) {
+                        return true
+                    }
+                    continue
                 }
                 val devName = dev.name
                 if (devName != null) {
                     val shortUid = YuiTagProtocol.extractShortUidFromName(devName)
-                    if (shortUid != null && YuiTagProtocol.uidMatches(shortUid, uid)) {
+                    if (shortUid != null &&
+                        YuiTagProtocol.uidMatches(shortUid, uid) &&
+                        monitoredTags.keys.count { YuiTagProtocol.uidMatches(shortUid, it) } == 1
+                    ) {
                         return true
                     }
                 }

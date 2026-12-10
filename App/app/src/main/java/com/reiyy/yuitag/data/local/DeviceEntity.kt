@@ -15,7 +15,7 @@ import com.reiyy.yuitag.data.YuiTagDevice
 @TypeConverters(Converters::class)
 data class DeviceEntity(
     @PrimaryKey
-    val uid: String,                    // 短ID (4 hex chars), 扫描匹配用
+    val uid: String,                    // 6 字节完整 UID (12 位 hex), 扫描匹配用
     val serialNumber: String = "",      // 完整序列号 12 bytes = 24 hex chars，蓝牙 DIS 读取
     val customName: String,             // 用户自定义名称
     val deviceType: String = "自定义",  // 设备类型标签

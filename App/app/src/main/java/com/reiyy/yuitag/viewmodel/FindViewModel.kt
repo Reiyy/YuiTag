@@ -235,7 +235,7 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
         val record = result.scanRecord ?: return
 
         val adData = YuiTagProtocol.parseManufacturerData(record)
-        val foundUid = adData?.shortUid
+        val foundUid = adData?.uid
             ?: result.device.name?.let { YuiTagProtocol.extractShortUidFromName(it) }
             ?: return
 
@@ -541,7 +541,7 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(ringActive = nextRing) }
             dispatchLiveNotification(forceImmediate = true)
             viewModelScope.launch {
-                session.sendRingAwait(nextRing, 1500L)
+                session.sendRingAwait(nextRing, 2500L)
             }
         } else {
             // 回退：经由统一会话发送响铃
@@ -552,7 +552,7 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
             viewModelScope.launch {
                 _uiState.update { it.copy(ringBusy = true) }
                 val result = repository.bleConnectionManager.withSession(uid, bleDevice, device?.aesKey) { s ->
-                    s.sendRingAwait(true, 1500L)
+                    s.sendRingAwait(true, 2500L)
                 }
                 _uiState.update { it.copy(ringBusy = false, ringActive = result.getOrNull() == true) }
                 dispatchLiveNotification(forceImmediate = true)

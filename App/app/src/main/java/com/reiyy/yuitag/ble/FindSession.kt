@@ -6,8 +6,11 @@ import android.bluetooth.BluetoothGattCharacteristic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -33,7 +36,7 @@ class FindSession(
     private val paramChar: BluetoothGattCharacteristic?,
     private val aesKey: ByteArray?,
     val negotiatedMtu: Int = 23
-) {
+) : BleConnectionManager.ManagedSession {
     companion object {
         private const val TAG = "FindSession"
         private const val HEARTBEAT_CHECK_INTERVAL_MS = 15_000L
@@ -42,6 +45,8 @@ class FindSession(
 
     private val opMutex = Mutex()
     private val seqCounter = AtomicInteger(1)
+    private val opTokenGen = AtomicInteger(0)
+    private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** 生成 1..255 循环请求序号（用于匹配 V2 通知回显） */
     fun nextSeq(): Byte {
@@ -53,7 +58,9 @@ class FindSession(
 
     private var heartbeatJob: Job? = null
     private var heartbeatScope: CoroutineScope? = null
+    @Volatile
     private var disconnectRequested = false
+    @Volatile
     private var physicallyDisconnected = false
 
     // 最近一次向设备发送任何指令/参数帧的时间戳，用于空闲保活判定
@@ -61,74 +68,93 @@ class FindSession(
     private var lastTxTimeMs: Long = System.currentTimeMillis()
 
     /** 会话是否已请求断开或已物理断开（供会话复用方判定可用性） */
-    val isDisconnected: Boolean get() = disconnectRequested || physicallyDisconnected
+    override val isDisconnected: Boolean get() = disconnectRequested || physicallyDisconnected
 
     var onRssiRead: ((Int) -> Unit)? = null
     var onCommandNotify: ((Int) -> Unit)? = null
 
     // 断线监听（可注册多个，由连接管理方在断线时统一通知）
-    private val disconnectListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+    private val disconnectLock = Any()
+    private val disconnectListeners = mutableListOf<() -> Unit>()
 
     // await 写入的挂起等待器（同一通道同一时刻仅允许一个挂起）
-    private var pendingCmdAwait: CompletableDeferred<Boolean>? = null
-    private var pendingCmdWriteAwait: CompletableDeferred<Int>? = null
+    private var pendingCmdAwait: CompletableDeferred<ByteArray?>? = null
+    private var pendingCmdWriteAwait: Pair<Int, CompletableDeferred<Int>>? = null
     @Volatile
     private var expectedCmdSeq: Int? = null
 
     private var pendingParamAwait: CompletableDeferred<Boolean>? = null
-    private var pendingParamWriteAwait: CompletableDeferred<Int>? = null
+    private var pendingParamWriteAwait: Pair<Int, CompletableDeferred<Int>>? = null
     @Volatile
     private var expectedParamSeq: Int? = null
 
-    // PARAM 通道的数据型响应（如 FindMy 状态查询：[0x63][...]），按首字节匹配
-    private var pendingParamDataAwait: Pair<Byte, CompletableDeferred<ByteArray>>? = null
     // 读特征值等待器（串行队列保证同时仅一个读）
     private var readAwait: CompletableDeferred<ByteArray?>? = null
-    // 物理断开回调等待器（供 awaitDisconnected 使用）
-    private var disconnectDeferred: CompletableDeferred<Unit>? = null
+    // 物理断开信号（单次完成，供并发等待方唤醒）
+    private val disconnectDeferred = CompletableDeferred<Unit>()
 
-    fun addDisconnectListener(listener: () -> Unit) {
-        disconnectListeners.add(listener)
+    init {
+        if (aesKey != null) {
+            ensureHeartbeatRunning()
+        }
+    }
+
+    override fun addDisconnectListener(listener: () -> Unit) {
+        val alreadyDisconnected = synchronized(disconnectLock) {
+            if (physicallyDisconnected) {
+                true
+            } else {
+                disconnectListeners.add(listener)
+                false
+            }
+        }
+        if (alreadyDisconnected) {
+            listener()
+        }
     }
 
     fun removeDisconnectListener(listener: () -> Unit) {
-        disconnectListeners.remove(listener)
+        synchronized(disconnectLock) {
+            disconnectListeners.remove(listener)
+        }
     }
 
     /** BLE 协议栈报告断开（外部断开或主动断开后的回调）时调用 */
     fun notifyDisconnected() {
-        physicallyDisconnected = true
-        disconnectListeners.forEach { it() }
-        disconnectListeners.clear()
+        val listeners = synchronized(disconnectLock) {
+            physicallyDisconnected = true
+            val copy = disconnectListeners.toList()
+            disconnectListeners.clear()
+            copy
+        }
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        sessionScope.cancel()
+        listeners.forEach { it() }
         completePendingAwaits()
-        disconnectDeferred?.let { if (it.isActive) it.complete(Unit) }
-        disconnectDeferred = null
+        disconnectDeferred.complete(Unit)
     }
 
     private fun completePendingAwaits() {
-        pendingCmdAwait?.let { if (it.isActive) it.complete(false) }
+        pendingCmdAwait?.let { if (it.isActive) it.complete(null) }
         pendingCmdAwait = null
-        pendingCmdWriteAwait?.let { if (it.isActive) it.complete(BluetoothGatt.GATT_FAILURE) }
+        pendingCmdWriteAwait?.second?.let { if (it.isActive) it.complete(BluetoothGatt.GATT_FAILURE) }
         pendingCmdWriteAwait = null
         expectedCmdSeq = null
         pendingParamAwait?.let { if (it.isActive) it.complete(false) }
         pendingParamAwait = null
-        pendingParamWriteAwait?.let { if (it.isActive) it.complete(BluetoothGatt.GATT_FAILURE) }
+        pendingParamWriteAwait?.second?.let { if (it.isActive) it.complete(BluetoothGatt.GATT_FAILURE) }
         pendingParamWriteAwait = null
         expectedParamSeq = null
-        pendingParamDataAwait?.second?.let { if (it.isActive) it.complete(ByteArray(0)) }
-        pendingParamDataAwait = null
         readAwait?.let { if (it.isActive) it.complete(null) }
         readAwait = null
     }
 
-    fun startHeartbeat(scope: CoroutineScope, immediateFirst: Boolean = false) {
-        heartbeatScope = scope
-        heartbeatJob?.cancel()
-        heartbeatJob = scope.launch {
-            // 复用会话场景：会话可能已接近固件心跳超时，首包立即发出再进入周期循环
-            if (immediateFirst) sendHeartbeat()
-            while (isActive) {
+    private fun ensureHeartbeatRunning() {
+        if (disconnectRequested || physicallyDisconnected) return
+        if (heartbeatJob?.isActive == true) return
+        heartbeatJob = sessionScope.launch {
+            while (isActive && !disconnectRequested && !physicallyDisconnected) {
                 delay(HEARTBEAT_CHECK_INTERVAL_MS)
                 // 仅当距最近一次业务写操作超过 45s 时才补发保活包，减少空口唤醒与功耗
                 if (System.currentTimeMillis() - lastTxTimeMs >= HEARTBEAT_IDLE_THRESHOLD_MS) {
@@ -138,9 +164,17 @@ class FindSession(
         }
     }
 
+    fun startHeartbeat(scope: CoroutineScope, immediateFirst: Boolean = false) {
+        heartbeatScope = scope
+        ensureHeartbeatRunning()
+        // 复用会话场景：会话可能已接近固件心跳超时，首包立即发出
+        if (immediateFirst) {
+            sessionScope.launch { sendHeartbeat() }
+        }
+    }
+
     fun stopHeartbeat() {
-        heartbeatJob?.cancel()
-        heartbeatJob = null
+        // 心跳随会话断开统一停止
     }
 
     private suspend fun sendHeartbeat() {
@@ -161,7 +195,7 @@ class FindSession(
     }
 
     /** 挂起发送响铃指令并等待固件通知确认 */
-    suspend fun sendRingAwait(enable: Boolean, timeoutMs: Long = 1200L): Boolean {
+    suspend fun sendRingAwait(enable: Boolean, timeoutMs: Long = 2500L): Boolean {
         val key = aesKey ?: return false
         if (disconnectRequested || physicallyDisconnected) return false
         val frame = CryptoUtils.buildCommandFrame(
@@ -174,7 +208,7 @@ class FindSession(
     }
 
     /** 挂起发送查找模式开关指令并等待固件通知确认 */
-    suspend fun sendFindModeAwait(enable: Boolean, timeoutMs: Long = 1200L): Boolean {
+    suspend fun sendFindModeAwait(enable: Boolean, timeoutMs: Long = 2500L): Boolean {
         val key = aesKey ?: return false
         if (disconnectRequested || physicallyDisconnected) return false
         val frame = CryptoUtils.buildCommandFrame(
@@ -186,13 +220,13 @@ class FindSession(
         return writeCmdAwait(frame, timeoutMs)
     }
 
-    /** CMD 通知：校验 2B [Seq][Status] 并完成挂起请求 */
+    /** CMD 通知：校验统一信封 (Seq, Status, OptionalPayload...) 并完成挂起请求 */
     fun handleCommandNotify(value: ByteArray) {
         val status = YuiTagProtocol.extractStatus(value)
         val respSeq = YuiTagProtocol.extractSeq(value)
         val expSeq = expectedCmdSeq
         if (expSeq != null) {
-            if (value.size != 2 || respSeq != expSeq) {
+            if (value.size < 2 || respSeq != expSeq) {
                 FileLog.w(TAG, "忽略不匹配 CMD 通知: 期望Seq=$expSeq actualLen=${value.size} 实际Seq=$respSeq status=0x${status.toString(16)}")
                 return
             }
@@ -200,35 +234,29 @@ class FindSession(
             pendingCmdAwait?.let { d ->
                 pendingCmdAwait = null
                 expectedCmdSeq = null
-                if (d.isActive) d.complete(status == YuiTagProtocol.STATUS_SUCCESS)
+                if (d.isActive) d.complete(value)
             }
             return
         }
-        if (value.size == 2) {
+        if (value.size >= 2) {
             onCommandNotify?.invoke(status)
         }
     }
 
-    /** PARAM 通知：优先匹配数据帧（如 FindMy 状态），其次校验 2B [Seq][Status] 完成挂起写入 */
+    /** PARAM 通知：校验 (Seq, Status, OptionalPayload...) 完成挂起写入 */
     fun handleParamNotify(value: ByteArray) {
-        val dataAwait = pendingParamDataAwait
-        if (dataAwait != null && value.isNotEmpty() && value[0] == dataAwait.first) {
-            pendingParamDataAwait = null
-            if (dataAwait.second.isActive) dataAwait.second.complete(value)
-            return
-        }
         val status = YuiTagProtocol.extractStatus(value)
         val respSeq = YuiTagProtocol.extractSeq(value)
         val expSeq = expectedParamSeq
         if (expSeq != null) {
-            if (value.size != 2 || respSeq != expSeq) {
+            if (value.size < 2 || respSeq != expSeq) {
                 FileLog.w(TAG, "忽略不匹配 PARAM 通知: 期望Seq=$expSeq actualLen=${value.size} 实际Seq=$respSeq status=0x${status.toString(16)}")
                 return
             }
             pendingParamAwait?.let { d ->
                 pendingParamAwait = null
                 expectedParamSeq = null
-                if (d.isActive) d.complete(status == YuiTagProtocol.STATUS_SUCCESS)
+                if (d.isActive) d.complete(YuiTagProtocol.isNotificationSuccess(value))
             }
         }
     }
@@ -237,15 +265,15 @@ class FindSession(
     fun handleCharacteristicWrite(ch: BluetoothGattCharacteristic, status: Int) {
         when (ch.uuid) {
             cmdChar?.uuid -> {
-                pendingCmdWriteAwait?.let { d ->
+                pendingCmdWriteAwait?.let { pair ->
                     pendingCmdWriteAwait = null
-                    if (d.isActive) d.complete(status)
+                    if (pair.second.isActive) pair.second.complete(status)
                 }
             }
             paramChar?.uuid -> {
-                pendingParamWriteAwait?.let { d ->
+                pendingParamWriteAwait?.let { pair ->
                     pendingParamWriteAwait = null
-                    if (d.isActive) d.complete(status)
+                    if (pair.second.isActive) pair.second.complete(status)
                 }
             }
         }
@@ -266,14 +294,14 @@ class FindSession(
         val ch = cmdChar ?: return false
         if (disconnectRequested || physicallyDisconnected) return false
         if (pendingCmdAwait != null || pendingCmdWriteAwait != null) return false
+        val token = opTokenGen.incrementAndGet()
         val writeDeferred = CompletableDeferred<Int>()
-        pendingCmdWriteAwait = writeDeferred
+        pendingCmdWriteAwait = token to writeDeferred
         expectedCmdSeq = null
         return try {
             ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             ch.value = data
             if (!gatt.writeCharacteristic(ch)) {
-                pendingCmdWriteAwait = null
                 return false
             }
             val writeStatus = withTimeout(timeoutMs) { writeDeferred.await() }
@@ -281,69 +309,72 @@ class FindSession(
             if (ok) lastTxTimeMs = System.currentTimeMillis()
             ok
         } catch (_: TimeoutCancellationException) {
-            pendingCmdWriteAwait = null
             false
         } catch (e: CancellationException) {
-            pendingCmdWriteAwait = null
             throw e
         } catch (_: Exception) {
-            pendingCmdWriteAwait = null
             false
+        } finally {
+            if (pendingCmdWriteAwait?.first == token) {
+                pendingCmdWriteAwait = null
+            }
         }
     }
 
-    /** 写入 CMD 特征并等待固件响应确认（失败/超时返回 false） */
+    /** 写入 CMD 特征并等待固件统一响应通知（失败/超时返回 null） */
     @SuppressLint("MissingPermission")
-    suspend fun writeCmdAwait(data: ByteArray, timeoutMs: Long = 8000L): Boolean =
+    suspend fun writeCmdAwaitResponse(data: ByteArray, timeoutMs: Long = 8000L): ByteArray? =
         opMutex.withLock { writeCmdAwaitLocked(data, timeoutMs) }
 
-    private suspend fun writeCmdAwaitLocked(data: ByteArray, timeoutMs: Long): Boolean {
-        val ch = cmdChar ?: return false
-        if (disconnectRequested || physicallyDisconnected) return false
-        if (data.size < YuiTagProtocol.V2_HEADER_LEN + 2 ||
-            data.size > YuiTagProtocol.V2_HEADER_LEN + YuiTagProtocol.CMD_DECRYPT_BUF_MAX_LEN
-        ) {
-            FileLog.w(TAG, "writeCmdAwait rejected: invalid V2 len=${data.size}")
-            return false
+    /** 写入 CMD 特征并等待固件成功确认（失败/超时返回 false） */
+    @SuppressLint("MissingPermission")
+    suspend fun writeCmdAwait(data: ByteArray, timeoutMs: Long = 8000L): Boolean =
+        writeCmdAwaitResponse(data, timeoutMs)?.let { YuiTagProtocol.isNotificationSuccess(it) } == true
+
+    private suspend fun writeCmdAwaitLocked(data: ByteArray, timeoutMs: Long): ByteArray? {
+        val ch = cmdChar ?: return null
+        if (disconnectRequested || physicallyDisconnected) return null
+        val minLen = YuiTagProtocol.V2_OVERHEAD_LEN + YuiTagProtocol.FRAME_PLAIN_MIN_LEN
+        val maxLen = YuiTagProtocol.V2_OVERHEAD_LEN + YuiTagProtocol.CMD_DECRYPT_BUF_MAX_LEN
+        if (data.size < minLen || data.size > maxLen) {
+            FileLog.w(TAG, "writeCmdAwait rejected: invalid V2 len=${data.size} (expected $minLen..$maxLen)")
+            return null
         }
-        if (pendingCmdAwait != null || pendingCmdWriteAwait != null) return false
-        val notifyDeferred = CompletableDeferred<Boolean>()
+        if (pendingCmdAwait != null || pendingCmdWriteAwait != null) return null
+        val token = opTokenGen.incrementAndGet()
+        val notifyDeferred = CompletableDeferred<ByteArray?>()
         val writeDeferred = CompletableDeferred<Int>()
         pendingCmdAwait = notifyDeferred
-        pendingCmdWriteAwait = writeDeferred
+        pendingCmdWriteAwait = token to writeDeferred
         expectedCmdSeq = data[0].toInt() and 0xFF
         return try {
             ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             ch.value = data
             if (!gatt.writeCharacteristic(ch)) {
-                pendingCmdAwait = null
-                pendingCmdWriteAwait = null
-                expectedCmdSeq = null
-                return false
+                return null
             }
             withTimeout(timeoutMs) {
                 val writeStatus = writeDeferred.await()
-                if (writeStatus == BluetoothGatt.GATT_SUCCESS) {
-                    lastTxTimeMs = System.currentTimeMillis()
+                if (writeStatus != BluetoothGatt.GATT_SUCCESS) {
+                    return@withTimeout null
                 }
-                val notifyOk = notifyDeferred.await()
-                writeStatus == BluetoothGatt.GATT_SUCCESS && notifyOk
+                lastTxTimeMs = System.currentTimeMillis()
+                notifyDeferred.await()
             }
         } catch (_: TimeoutCancellationException) {
-            pendingCmdAwait = null
-            pendingCmdWriteAwait = null
-            expectedCmdSeq = null
-            false
+            null
         } catch (e: CancellationException) {
-            pendingCmdAwait = null
-            pendingCmdWriteAwait = null
-            expectedCmdSeq = null
             throw e
         } catch (_: Exception) {
-            pendingCmdAwait = null
-            pendingCmdWriteAwait = null
-            expectedCmdSeq = null
-            false
+            null
+        } finally {
+            if (pendingCmdWriteAwait?.first == token) {
+                pendingCmdWriteAwait = null
+            }
+            if (pendingCmdAwait === notifyDeferred) {
+                pendingCmdAwait = null
+                expectedCmdSeq = null
+            }
         }
     }
 
@@ -355,50 +386,47 @@ class FindSession(
     private suspend fun writeParamAwaitLocked(data: ByteArray, timeoutMs: Long): Boolean {
         val ch = paramChar ?: return false
         if (disconnectRequested || physicallyDisconnected) return false
-        if (data.size < YuiTagProtocol.V2_HEADER_LEN + 2 ||
-            data.size > YuiTagProtocol.V2_HEADER_LEN + YuiTagProtocol.PARAM_DECRYPT_BUF_MAX_LEN
-        ) {
-            FileLog.w(TAG, "writeParamAwait rejected: invalid V2 len=${data.size}")
+        val minLen = YuiTagProtocol.V2_OVERHEAD_LEN + YuiTagProtocol.FRAME_PLAIN_MIN_LEN
+        val maxLen = YuiTagProtocol.V2_OVERHEAD_LEN + YuiTagProtocol.PARAM_DECRYPT_BUF_MAX_LEN
+        if (data.size < minLen || data.size > maxLen) {
+            FileLog.w(TAG, "writeParamAwait rejected: invalid V2 len=${data.size} (expected $minLen..$maxLen)")
             return false
         }
         if (pendingParamAwait != null || pendingParamWriteAwait != null) return false
+        val token = opTokenGen.incrementAndGet()
         val notifyDeferred = CompletableDeferred<Boolean>()
         val writeDeferred = CompletableDeferred<Int>()
         pendingParamAwait = notifyDeferred
-        pendingParamWriteAwait = writeDeferred
+        pendingParamWriteAwait = token to writeDeferred
         expectedParamSeq = data[0].toInt() and 0xFF
         return try {
             ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             ch.value = data
             if (!gatt.writeCharacteristic(ch)) {
-                pendingParamAwait = null
-                pendingParamWriteAwait = null
-                expectedParamSeq = null
                 return false
             }
             withTimeout(timeoutMs) {
                 val writeStatus = writeDeferred.await()
-                if (writeStatus == BluetoothGatt.GATT_SUCCESS) {
-                    lastTxTimeMs = System.currentTimeMillis()
+                if (writeStatus != BluetoothGatt.GATT_SUCCESS) {
+                    return@withTimeout false
                 }
-                val notifyOk = notifyDeferred.await()
-                writeStatus == BluetoothGatt.GATT_SUCCESS && notifyOk
+                lastTxTimeMs = System.currentTimeMillis()
+                notifyDeferred.await()
             }
         } catch (_: TimeoutCancellationException) {
-            pendingParamAwait = null
-            pendingParamWriteAwait = null
-            expectedParamSeq = null
             false
         } catch (e: CancellationException) {
-            pendingParamAwait = null
-            pendingParamWriteAwait = null
-            expectedParamSeq = null
             throw e
         } catch (_: Exception) {
-            pendingParamAwait = null
-            pendingParamWriteAwait = null
-            expectedParamSeq = null
             false
+        } finally {
+            if (pendingParamWriteAwait?.first == token) {
+                pendingParamWriteAwait = null
+            }
+            if (pendingParamAwait === notifyDeferred) {
+                pendingParamAwait = null
+                expectedParamSeq = null
+            }
         }
     }
 
@@ -520,37 +548,21 @@ class FindSession(
         return writeCmdAwait(CryptoUtils.buildFindMyTimeSyncFrame(unixTime, key, nextSeq()))
     }
 
-    /** 查询 Find My 状态：写 CMD 帧，等待 PARAM 通道数据型通知 */
-    @SuppressLint("MissingPermission")
-    suspend fun getFindMyStatus(): YuiTagProtocol.FindMyStatus? = opMutex.withLock {
-        val ch = cmdChar ?: return@withLock null
-        val key = aesKey ?: return@withLock null
-        if (disconnectRequested || physicallyDisconnected) return@withLock null
-        val deferred = CompletableDeferred<ByteArray>()
-        val writeDeferred = CompletableDeferred<Int>()
-        pendingParamDataAwait = YuiTagProtocol.CMD_FINDMY_STATUS to deferred
-        pendingCmdWriteAwait = writeDeferred
-        try {
-            ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            ch.value = CryptoUtils.buildFindMyStatusFrame(key, nextSeq())
-            if (!gatt.writeCharacteristic(ch)) return@withLock null
-            val resp = withTimeout(8000L) {
-                val writeStatus = writeDeferred.await()
-                if (writeStatus != BluetoothGatt.GATT_SUCCESS) return@withTimeout ByteArray(0)
-                lastTxTimeMs = System.currentTimeMillis()
-                deferred.await()
-            }
-            if (resp.isEmpty()) null else CryptoUtils.parseFindMyStatusResponse(resp)
-        } catch (_: TimeoutCancellationException) {
-            null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        } finally {
-            pendingParamDataAwait = null
-            pendingCmdWriteAwait = null
-        }
+    /** 查询 Find My 状态：写 CMD 帧，在同一 CMD 通道接收带 Seq 的统一响应 */
+    suspend fun getFindMyStatus(): YuiTagProtocol.FindMyStatus? {
+        val key = aesKey ?: return null
+        if (disconnectRequested || physicallyDisconnected) return null
+        val resp = writeCmdAwaitResponse(CryptoUtils.buildFindMyStatusFrame(key, nextSeq())) ?: return null
+        return CryptoUtils.parseFindMyStatusResponse(resp)
+    }
+
+    /** 触发实时电量检测并在 CMD 统一响应中获取百分比（0..100，失败返回 null） */
+    suspend fun queryBattery(): Int? {
+        val key = aesKey ?: return null
+        if (disconnectRequested || physicallyDisconnected) return null
+        val resp = writeCmdAwaitResponse(CryptoUtils.buildBatteryRequestFrame(key, nextSeq())) ?: return null
+        if (resp.size < 3 || !YuiTagProtocol.isNotificationSuccess(resp)) return null
+        return resp[2].toInt() and 0xFF
     }
 
     suspend fun writePeriodConfig(periodIndex: Int): Boolean {
@@ -579,10 +591,10 @@ class FindSession(
         val key = aesKey ?: return false
         val maxFrameBytes = minOf(
             (negotiatedMtu - 3).coerceAtLeast(20),
-            YuiTagProtocol.V2_HEADER_LEN + YuiTagProtocol.PARAM_DECRYPT_BUF_MAX_LEN
+            YuiTagProtocol.V2_OVERHEAD_LEN + YuiTagProtocol.PARAM_DECRYPT_BUF_MAX_LEN
         )
-        // V2 固定开销 6B (Header 4B + CMD 1B + CRC 1B)，单条 TLV 需 2 + valLen
-        val maxBodyBytes = maxFrameBytes - 6
+        // V2 固定开销 9B (Header 4B + CMD 1B + HMAC 4B)，单条 TLV 需 2 + valLen
+        val maxBodyBytes = maxFrameBytes - (YuiTagProtocol.V2_OVERHEAD_LEN + 1)
         if (items.any { 2 + it.second.size > maxBodyBytes }) {
             FileLog.w(TAG, "writeBatchParams rejected: single item exceeds MTU/buffer limit (maxFrame=$maxFrameBytes)")
             return false
@@ -624,14 +636,14 @@ class FindSession(
 
         val maxAttPayload = minOf(
             negotiatedMtu - 3,
-            YuiTagProtocol.V2_HEADER_LEN + YuiTagProtocol.PARAM_DECRYPT_BUF_MAX_LEN
+            YuiTagProtocol.V2_OVERHEAD_LEN + YuiTagProtocol.PARAM_DECRYPT_BUF_MAX_LEN
         ).coerceAtMost(200)
-        // 批量 DATA 帧长 = Header(4B) + SubCmd(4B) + Count*28B + CRC(1B) = 9 + Count*28
-        if (maxAttPayload < 37) {
-            FileLog.w(TAG, "syncFixedKeys rejected: MTU 过小 (mtu=$negotiatedMtu, maxAttPayload=$maxAttPayload < 37)")
+        // 批量 DATA 帧长 = Header(4B) + SubCmd(4B) + Count*28B + HMAC(4B) = 12 + Count*28
+        if (maxAttPayload < 40) {
+            FileLog.w(TAG, "syncFixedKeys rejected: MTU 过小 (mtu=$negotiatedMtu, maxAttPayload=$maxAttPayload < 40)")
             return false
         }
-        val keysPerBatch = ((maxAttPayload - 9) / 28).coerceIn(1, 4)
+        val keysPerBatch = ((maxAttPayload - 12) / 28).coerceIn(1, 4)
 
         FileLog.i(TAG, "开始同步固定密钥池: 共 $total 个密钥 (mtu=$negotiatedMtu, batchSize=$keysPerBatch)")
         try { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Exception) {}
@@ -684,21 +696,23 @@ class FindSession(
      * 由连接管理器在“断开旧会话后建新连接”前调用，替代固定 delay。
      * 返回 true 表示回调已到达；超时返回 false（由调用方决定是否 forceClose 兜底）。
      */
-    suspend fun awaitDisconnected(timeoutMs: Long = 1500): Boolean {
+    override suspend fun awaitDisconnected(timeoutMs: Long): Boolean {
         if (physicallyDisconnected) return true
-        val d = CompletableDeferred<Unit>()
-        disconnectDeferred = d
         return try {
-            withTimeout(timeoutMs) { d.await() }
+            withTimeout(timeoutMs) { disconnectDeferred.await() }
             true
         } catch (_: Exception) {
-            false
+            physicallyDisconnected
         }
     }
 
     /** 强制关闭底层 gatt（断开确认超时后的兜底） */
     @SuppressLint("MissingPermission")
-    fun forceClose() {
+    override fun forceClose() {
+        disconnectRequested = true
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        sessionScope.cancel()
         try { gatt.disconnect() } catch (_: Exception) {}
         try { gatt.close() } catch (_: Exception) {}
     }
@@ -708,9 +722,11 @@ class FindSession(
      * 物理断开回调到达后由 BleGattClient 回调执行 close 并触发 notifyDisconnected；
      * 若回调超时未达，由连接管理器的 forceClose() 兜底关闭。
      */
-    fun disconnect() {
+    override fun disconnect() {
         disconnectRequested = true
-        stopHeartbeat()
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        sessionScope.cancel()
         completePendingAwaits()
         try { gatt.disconnect() } catch (_: Exception) {}
     }
