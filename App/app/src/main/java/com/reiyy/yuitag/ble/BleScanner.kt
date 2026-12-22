@@ -26,16 +26,16 @@ class BleScanner(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun scanResults(
-        scanMode: Int = ScanSettings.SCAN_MODE_LOW_LATENCY
+        scanMode: Int = ScanSettings.SCAN_MODE_LOW_LATENCY,
+        filters: List<ScanFilter> = YuiTagProtocol.createScanFilters()
     ): Flow<ScanResult> = callbackFlow {
         val adapter = bluetoothAdapter
             ?: throw IllegalStateException("Bluetooth not supported on this device")
         val scanner: BluetoothLeScanner = adapter.bluetoothLeScanner
             ?: throw IllegalStateException("BLE scanner not available")
 
-        // 只匹配 YuiTag 厂商数据（0x7722）：在协议栈/芯片硬件内部过滤，避免无关广播回调消耗 CPU。
-        // 绑定与未绑定模式均携带厂商数据；名称解析路径保留作回退。
-        val scanFilters = YuiTagProtocol.createScanFilters()
+        // 默认仅匹配 YuiTag V2 (0x7722 + 0x02)；迁移工具等兼容场景可显式传入 filters 捕获全版本 0x7722 广播
+        val scanFilters = filters
 
         val settings = ScanSettings.Builder()
             .setScanMode(scanMode)
@@ -94,7 +94,7 @@ class BleScanner(private val context: Context) {
             try {
                 scanner.stopScan(callback)
             } catch (_: Exception) {
-                // Scanner may already be stopped
+                // 扫描可能已停止
             }
         }
     }

@@ -17,19 +17,27 @@ import javax.crypto.spec.SecretKeySpec
 class YuiTagProtocolV2Test {
 
     private val testAesKey = ByteArray(16) { (it + 0x10).toByte() }
+    private val testConnNonce = byteArrayOf(
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88.toByte()
+    )
 
-    private fun decryptAndVerifyV2Frame(frame: ByteArray, aesKey: ByteArray = testAesKey): ByteArray {
+    private fun decryptAndVerifyV2Frame(
+        frame: ByteArray,
+        connNonce: ByteArray = testConnNonce,
+        aesKey: ByteArray = testAesKey
+    ): ByteArray {
         assertTrue(
             "V2 frame too short: ${frame.size}",
             frame.size >= YuiTagProtocol.V2_OVERHEAD_LEN + YuiTagProtocol.FRAME_PLAIN_MIN_LEN
         )
         val authLen = frame.size - YuiTagProtocol.V2_TAG_LEN
-        val expectedTag = CryptoUtils.hmacSha256Tag4(aesKey, frame, 0, authLen)
+        val expectedTag = CryptoUtils.hmacSha256Tag4WithNonce(aesKey, connNonce, frame, 0, authLen)
         val actualTag = frame.copyOfRange(authLen, frame.size)
         assertArrayEquals("HMAC tag mismatch", expectedTag, actualTag)
 
         val iv = ByteArray(16)
         System.arraycopy(frame, 0, iv, 0, YuiTagProtocol.V2_HEADER_LEN)
+        System.arraycopy(connNonce, 0, iv, YuiTagProtocol.V2_HEADER_LEN, YuiTagProtocol.V2_CONN_NONCE_LEN)
         val cipher = Cipher.getInstance("AES/CTR/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), IvParameterSpec(iv))
         return cipher.doFinal(frame, YuiTagProtocol.V2_HEADER_LEN, authLen - YuiTagProtocol.V2_HEADER_LEN)
@@ -41,13 +49,13 @@ class YuiTagProtocolV2Test {
         val salt = byteArrayOf(0xA1.toByte(), 0xB2.toByte(), 0xC3.toByte())
         val payload = byteArrayOf(YuiTagProtocol.CMD_ID_RING, YuiTagProtocol.CMD_ACTION_ON)
 
-        val frame = CryptoUtils.encryptFrameV2WithSalt(payload, testAesKey, seq, salt)
+        val frame = CryptoUtils.encryptFrameV2WithSalt(payload, testAesKey, seq, salt, testConnNonce)
 
-        // 与固件 YuiTagCore 一致的跨端标准测试向量
+        // 与固件 YuiTagCore 一致的跨端标准测试向量 (绑定 8B ConnNonce)
         val expectedWire = byteArrayOf(
             0x5A.toByte(), 0xA1.toByte(), 0xB2.toByte(), 0xC3.toByte(),
-            0x50.toByte(), 0x6C.toByte(),
-            0x28.toByte(), 0x8F.toByte(), 0xF0.toByte(), 0x2E.toByte()
+            0xE9.toByte(), 0x1F.toByte(),
+            0x99.toByte(), 0xBF.toByte(), 0x97.toByte(), 0x31.toByte()
         )
         assertArrayEquals(expectedWire, frame)
         assertArrayEquals(payload, decryptAndVerifyV2Frame(frame))
@@ -55,33 +63,60 @@ class YuiTagProtocolV2Test {
 
     @Test
     fun encryptFrameV2_rejectsTamperedCiphertext() {
-        val frame = CryptoUtils.buildOtaAuthFrame(testAesKey, 0x10.toByte())
+        val frame = CryptoUtils.buildOtaAuthFrame(testAesKey, 0x10.toByte(), testConnNonce)
         val tampered = frame.copyOf()
         tampered[4] = (tampered[4].toInt() xor 0x01).toByte()
 
         val authLen = tampered.size - YuiTagProtocol.V2_TAG_LEN
-        val calcTag = CryptoUtils.hmacSha256Tag4(testAesKey, tampered, 0, authLen)
+        val calcTag = CryptoUtils.hmacSha256Tag4WithNonce(testAesKey, testConnNonce, tampered, 0, authLen)
         val actualTag = tampered.copyOfRange(authLen, tampered.size)
         assertFalse(calcTag.contentEquals(actualTag))
     }
 
     @Test
+    fun encryptFrameV2_crossConnectionReplayFailsWithDifferentConnNonce() {
+        val frame = CryptoUtils.buildUnbindFrame(testAesKey, 0x01.toByte(), testConnNonce)
+        val nextConnNonce = byteArrayOf(
+            0x99.toByte(), 0x88.toByte(), 0x77, 0x66, 0x55, 0x44, 0x33, 0x22
+        )
+
+        val authLen = frame.size - YuiTagProtocol.V2_TAG_LEN
+        val calcTag = CryptoUtils.hmacSha256Tag4WithNonce(testAesKey, nextConnNonce, frame, 0, authLen)
+        val actualTag = frame.copyOfRange(authLen, frame.size)
+        assertFalse(calcTag.contentEquals(actualTag))
+    }
+
+    @Test
+    fun buildGetNonceAndParseResponse_validatesHandshakeEnvelope() {
+        val req = CryptoUtils.buildGetNonceFrame()
+        assertArrayEquals(byteArrayOf(0x00, YuiTagProtocol.CMD_GET_NONCE), req)
+
+        val validResp = byteArrayOf(0x00, YuiTagProtocol.STATUS_SUCCESS.toByte()) + testConnNonce
+        assertArrayEquals(testConnNonce, CryptoUtils.parseGetNonceResponse(validResp))
+
+        assertNull(CryptoUtils.parseGetNonceResponse(null))
+        assertNull(CryptoUtils.parseGetNonceResponse(byteArrayOf(0x00, YuiTagProtocol.STATUS_FAILED.toByte())))
+        assertNull(CryptoUtils.parseGetNonceResponse(byteArrayOf(0x01, YuiTagProtocol.STATUS_SUCCESS.toByte()) + testConnNonce))
+        assertNull(CryptoUtils.parseGetNonceResponse(byteArrayOf(0x00, YuiTagProtocol.STATUS_SUCCESS.toByte()) + testConnNonce.copyOf(7)))
+    }
+
+    @Test
     fun buildBindVerifyAndOtaAndBatteryFrames_useV2Overhead() {
-        val verify = CryptoUtils.buildBindVerifyFrame(testAesKey, 0x01)
+        val verify = CryptoUtils.buildBindVerifyFrame(testAesKey, 0x01, testConnNonce)
         assertEquals(10, verify.size)
         assertArrayEquals(
             byteArrayOf(YuiTagProtocol.CMD_BIND_VERIFY, YuiTagProtocol.CMD_ACTION_EXEC),
             decryptAndVerifyV2Frame(verify)
         )
 
-        val ota = CryptoUtils.buildOtaAuthFrame(testAesKey, 0x7E)
+        val ota = CryptoUtils.buildOtaAuthFrame(testAesKey, 0x7E, testConnNonce)
         assertEquals(10, ota.size)
         assertArrayEquals(
             byteArrayOf(YuiTagProtocol.CMD_OTA_AUTH, YuiTagProtocol.CMD_ACTION_EXEC),
             decryptAndVerifyV2Frame(ota)
         )
 
-        val batt = CryptoUtils.buildBatteryRequestFrame(testAesKey, 0x12)
+        val batt = CryptoUtils.buildBatteryRequestFrame(testAesKey, 0x12, testConnNonce)
         assertEquals(10, batt.size)
         assertArrayEquals(
             byteArrayOf(YuiTagProtocol.CMD_BATTERY, YuiTagProtocol.CMD_ACTION_ON),
@@ -92,7 +127,7 @@ class YuiTagProtocolV2Test {
     @Test
     fun buildFindMyTimeSyncFrame_encodesFiveBytePlaintext() {
         val ts = 1767229200L
-        val frame = CryptoUtils.buildFindMyTimeSyncFrame(ts, testAesKey, 0x20)
+        val frame = CryptoUtils.buildFindMyTimeSyncFrame(ts, testAesKey, 0x20, testConnNonce)
         assertEquals(13, frame.size)
         val dec = decryptAndVerifyV2Frame(frame)
         assertEquals(5, dec.size)
@@ -112,7 +147,8 @@ class YuiTagProtocolV2Test {
             startIndex = 5,
             pubKeysX = listOf(key0),
             aesKey = testAesKey,
-            seq = seq
+            seq = seq,
+            connNonce = testConnNonce
         )
 
         // 4B 帧头 + 4B 子指令 + 28B 密钥 + 4B HMAC = 40B
@@ -138,7 +174,8 @@ class YuiTagProtocolV2Test {
             startIndex = 8,
             pubKeysX = keys,
             aesKey = testAesKey,
-            seq = seq
+            seq = seq,
+            connNonce = testConnNonce
         )
 
         // 4B 帧头 + (4 + 4*28) + 4B HMAC = 124B <= 128B (MTU 131 - 3)
@@ -159,12 +196,12 @@ class YuiTagProtocolV2Test {
 
     @Test(expected = IllegalArgumentException::class)
     fun buildKeysSyncBatchDataFrame_rejectsEmptyList() {
-        CryptoUtils.buildKeysSyncBatchDataFrame(0, emptyList(), testAesKey, 0x01)
+        CryptoUtils.buildKeysSyncBatchDataFrame(0, emptyList(), testAesKey, 0x01, testConnNonce)
     }
 
     @Test(expected = IllegalArgumentException::class)
     fun buildKeysSyncBatchDataFrame_rejectsInvalidKeyLength() {
-        CryptoUtils.buildKeysSyncBatchDataFrame(0, listOf(ByteArray(27)), testAesKey, 0x01)
+        CryptoUtils.buildKeysSyncBatchDataFrame(0, listOf(ByteArray(27)), testAesKey, 0x01, testConnNonce)
     }
 
     @Test
@@ -174,7 +211,7 @@ class YuiTagProtocolV2Test {
             YuiTagProtocol.CMD_INTERVAL_CONFIG to byteArrayOf(0xDC.toByte(), 0x05),
             YuiTagProtocol.CMD_TX_POWER_CONFIG to byteArrayOf(0x04)
         )
-        val frame = CryptoUtils.buildBatchParamWriteFrame(items, testAesKey, seq)
+        val frame = CryptoUtils.buildBatchParamWriteFrame(items, testAesKey, seq, testConnNonce)
 
         val decrypted = decryptAndVerifyV2Frame(frame)
         // [0x70][0x54, 0x02, 0xDC, 0x05][0x58, 0x01, 0x04]

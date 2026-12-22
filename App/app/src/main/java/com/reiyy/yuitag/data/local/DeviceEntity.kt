@@ -16,7 +16,7 @@ import com.reiyy.yuitag.data.YuiTagDevice
 data class DeviceEntity(
     @PrimaryKey
     val uid: String,                    // 6 字节完整 UID (12 位 hex), 扫描匹配用
-    val serialNumber: String = "",      // 完整序列号 12 bytes = 24 hex chars，蓝牙 DIS 读取
+    val serialNumber: String = "",      // 完整序列号 (6B = 12 位 hex，蓝牙 DIS 读取)
     val customName: String,             // 用户自定义名称
     val deviceType: String = "自定义",  // 设备类型标签
     val customIcon: String = "",        // 自定义类型时的 unicode 图标（emoji/符号）
@@ -140,7 +140,6 @@ data class DeviceEntity(
 
 fun DeviceEntity.toDomainModel(): YuiTagDevice = YuiTagDevice(
     uid = uid,
-    // name 恒为设备名（GATT/DIS），customName 仅为用户自定义展示名
     name = deviceName.ifEmpty { "YuiTag_${uid.take(4)}" },
     rssi = lastRssi,
     txPower = txPower,

@@ -45,4 +45,12 @@ interface NotificationDao {
         )
     """)
     suspend fun trimToMaxCount(maxCount: Int)
+
+    /** [临时迁移工具 - 后续版本可整体移除] 查询关联指定设备 UID 的通知 */
+    @Query("SELECT * FROM notifications WHERE deviceUid = :oldUid")
+    suspend fun getByDeviceUid(oldUid: String): List<NotificationEntity>
+
+    /** [临时迁移工具 - 后续版本可整体移除] 更新通知关联的完整 UID、跳转路由与发送方文本 */
+    @Query("UPDATE notifications SET deviceUid = :newUid, actionRoute = :newActionRoute, sender = :newSender WHERE id = :id")
+    suspend fun updateMigratedDeviceUid(id: Long, newUid: String, newActionRoute: String?, newSender: String)
 }

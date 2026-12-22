@@ -121,8 +121,8 @@ class OtaViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // 确保断开既有会话并确认物理断开（已断开时立即返回，有残留会话时安全释放）
-                repository.bleConnectionManager.disconnectAndAwait(deviceUid)
+                // 确保断开所有既有会话及在途关闭连接并确认物理断开
+                repository.bleConnectionManager.disconnectAllAndAwait()
 
                 _uiState.update { it.copy(status = "正在进行OTA授权...") }
 
@@ -239,7 +239,7 @@ class OtaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * NCS (nRF52832/52810) OTA：MCUmgr SMP over BLE。
+     * NCS (nRF52832) OTA：MCUmgr SMP over BLE。
      * 授权(0x6F) → 发现 SMP 服务 → image upload → image test/confirm → reset → 校验重启。
      */
     private fun startNcsOta(bleDevice: BluetoothDevice, device: YuiTagDevice, uri: Uri) {
@@ -251,8 +251,7 @@ class OtaViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            // 确保断开既有会话并确认物理断开（已断开时立即返回，有残留会话时安全释放）
-            repository.bleConnectionManager.disconnectAndAwait(device.uid)
+            repository.bleConnectionManager.disconnectAllAndAwait()
 
             // Phase 1: 连接 + OTA 授权 + 发现 SMP 服务
             val sessionResult = gattClient.connectForNcsOta(bleDevice, aesKey) { statusText ->
@@ -359,7 +358,6 @@ class OtaViewModel(application: Application) : AndroidViewModel(application) {
 
         _uiState.update { it.copy(status = "正在传输固件...", totalBytes = firmwareData.size) }
 
-        // Step 1: BEGIN
         _uiState.update { it.copy(status = "DFU Begin (0x00)...") }
         if (!bootSession.writeControl(YuiTagProtocol.OTA_OPCODE_BEGIN)) {
             bootSession.disconnect(); otaSession = null
@@ -368,7 +366,6 @@ class OtaViewModel(application: Application) : AndroidViewModel(application) {
         }
         delay(200)
 
-        // Step 2: 流式写入 GBL -> OTA Data
         val chunkSize = (bootSession.mtu - 3).coerceAtLeast(20)
         val totalBytes = firmwareData.size
         var offset = 0
@@ -377,6 +374,7 @@ class OtaViewModel(application: Application) : AndroidViewModel(application) {
         while (offset < totalBytes) {
             val end = minOf(offset + chunkSize, totalBytes)
             val chunk = firmwareData.copyOfRange(offset, end)
+            val writeStartMs = System.nanoTime() / 1_000_000L
             val success = bootSession.writeFirmware(chunk, useWriteNoResponse = true)
             if (!success) {
                 retries++
@@ -390,7 +388,11 @@ class OtaViewModel(application: Application) : AndroidViewModel(application) {
             }
             retries = 0
             offset = end
-            delay(27)
+            // 保留 >=27ms 最小发包间隔下限，避免无 ACK 流控的 BG22 AppLoader 内部 Flash 写缓冲溢出
+            val elapsedMs = (System.nanoTime() / 1_000_000L) - writeStartMs
+            if (elapsedMs < 27L) {
+                delay(27L - elapsedMs)
+            }
             val progress = offset.toFloat() / totalBytes.toFloat()
             _uiState.update { it.copy(
                 progress = progress,
@@ -399,11 +401,11 @@ class OtaViewModel(application: Application) : AndroidViewModel(application) {
             ) }
         }
 
-        // Step 3: 短暂等待 bootloader FIFO 排空
+        // 等待 bootloader FIFO 排空
         _uiState.update { it.copy(status = "等待设备处理数据...") }
         delay(3000)
 
-        // Step 4: END (0x03) 间隔轮询，直到设备响应，兜底 60s 超时
+        // 轮询 DFU END (0x03) 直至设备响应（兜底 120s 超时）
         _uiState.update { it.copy(status = "DFU End (0x03)...") }
         var endOk = false
         try {
@@ -527,7 +529,6 @@ class OtaViewModel(application: Application) : AndroidViewModel(application) {
         try {
             withTimeout(12000L) { appSeen.await() }
         } catch (_: Exception) {
-            // 12s 超时未观察到 APP 广播
         } finally {
             try { scanner.stopScan(callback) } catch (_: Exception) {}
         }

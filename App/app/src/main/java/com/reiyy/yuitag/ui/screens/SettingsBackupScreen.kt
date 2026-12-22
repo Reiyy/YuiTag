@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -63,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import com.reiyy.yuitag.ble.FileLog
 import com.reiyy.yuitag.data.ConfigBackupManager
 import com.reiyy.yuitag.data.DeviceRepository
+import com.reiyy.yuitag.data.LegacyUidMigrationTool
 import com.reiyy.yuitag.data.formatUid
 import com.reiyy.yuitag.data.local.DeviceEntity
 import com.reiyy.yuitag.data.local.DeviceType
@@ -81,12 +83,18 @@ import java.util.Locale
 @Composable
 fun SettingsBackupScreen(
     repository: DeviceRepository,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onNavigateToUidMigration: () -> Unit = {},
+    onNavigateToLegacyOta: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val boundDevices by repository.boundDevicesFlow.collectAsState(initial = emptyList())
+    // [临时迁移工具 - 后续版本可整体移除]
+    val legacyDeviceCount = remember(boundDevices) {
+        boundDevices.count { LegacyUidMigrationTool.isLegacyUid(it.uid) }
+    }
 
     var isExporting by remember { mutableStateOf(false) }
     var isImporting by remember { mutableStateOf(false) }
@@ -96,6 +104,8 @@ fun SettingsBackupScreen(
 
     var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
     var pendingImportPreview by remember { mutableStateOf<ConfigBackupManager.ImportPreview?>(null) }
+    // [临时迁移工具 - 后续版本可整体移除] 导入含旧短 UID 的备份包后引导转换
+    var showPostImportMigrationPrompt by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")
@@ -197,12 +207,41 @@ fun SettingsBackupScreen(
                             }
                         }
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        if (withContext(Dispatchers.IO) { LegacyUidMigrationTool.hasLegacyDevices(context) }) {
+                            showPostImportMigrationPrompt = true
+                        }
                     } catch (e: Throwable) {
                         FileLog.e("Backup", "导入失败: ${e.message}", e)
                         Toast.makeText(context, "导入失败: ${e.message}", Toast.LENGTH_SHORT).show()
                     } finally {
                         isImporting = false
                     }
+                }
+            }
+        )
+    }
+
+    // [临时迁移工具 - 后续版本可整体移除] 导入后检测到短 UID 的转换提醒弹窗
+    if (showPostImportMigrationPrompt) {
+        AlertDialog(
+            onDismissRequest = { showPostImportMigrationPrompt = false },
+            title = { Text("检测到旧版短 UID 数据") },
+            text = {
+                Text("导入的设备中包含旧版 4 位短 UID 记录。升级为 12 位完整 UID 后方可正常扫描识别与关联历史轨迹，是否立即前往升级？")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPostImportMigrationPrompt = false
+                        onNavigateToUidMigration()
+                    }
+                ) {
+                    Text("立即前往")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPostImportMigrationPrompt = false }) {
+                    Text("稍后手动升级")
                 }
             }
         )
@@ -274,6 +313,36 @@ fun SettingsBackupScreen(
                                 modifier = Modifier.size(20.dp),
                                 strokeWidth = 2.dp
                             )
+                        }
+                    }
+                )
+            }
+
+            // [临时迁移工具 - 后续版本可整体移除]
+            SettingsHeader("数据维护")
+            SettingsCard {
+                SettingsRow(
+                    icon = Icons.Outlined.Devices,
+                    title = "旧版短 UID 数据升级",
+                    subtitle = if (legacyDeviceCount > 0) {
+                        "检测到 $legacyDeviceCount 台 4 位短 UID 旧设备记录，点击升级为 12 位完整 UID"
+                    } else {
+                        "检查并将旧版 4 位短 UID 记录替换为 12 位完整 UID（当前无需转换）"
+                    },
+                    onClick = {
+                        if (!isBusy) {
+                            onNavigateToUidMigration()
+                        }
+                    }
+                )
+                HorizontalDivider()
+                SettingsRow(
+                    icon = Icons.Outlined.SystemUpdate,
+                    title = "旧版固件兼容 OTA 升级",
+                    subtitle = "用于将 V1 或初版 V2 固件设备升级至最新固件（支持自动识别与手动指定协议）",
+                    onClick = {
+                        if (!isBusy) {
+                            onNavigateToLegacyOta()
                         }
                     }
                 )

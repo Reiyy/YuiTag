@@ -74,18 +74,26 @@ class DevOptionsViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun updateBroadcastName(name: String) {
-        if (name.toByteArray(Charsets.UTF_8).size > 24) return
-        _uiState.update { it.copy(broadcastName = name) }
+        val clean = name.replace("\u0000", "")
+        if (clean.toByteArray(Charsets.UTF_8).size > 24) return
+        _uiState.update { it.copy(broadcastName = clean) }
     }
 
     fun saveName(onSaved: () -> Unit) {
         val deviceUid = uid ?: return
-        // 防止重复提交
         if (_uiState.value.isSaving) return
         viewModelScope.launch {
             _uiState.update { it.copy(isSaving = true, saveError = null) }
 
-            val name = _uiState.value.broadcastName
+            val name = _uiState.value.broadcastName.trim()
+            if (name.isEmpty()) {
+                _uiState.update { it.copy(isSaving = false, saveError = "广播名称不能为空") }
+                return@launch
+            }
+            if (name.contains('\u0000')) {
+                _uiState.update { it.copy(isSaving = false, saveError = "广播名称包含非法字符") }
+                return@launch
+            }
             if (name.toByteArray(Charsets.UTF_8).size > 24) {
                 _uiState.update { it.copy(isSaving = false, saveError = "广播名称不能超过 24 字节") }
                 return@launch
@@ -183,7 +191,7 @@ class DevOptionsViewModel(application: Application) : AndroidViewModel(applicati
 
     // --- Find My 派生当前密钥（调试） ---
 
-    /** 派生当前密钥并写入文件日志（由主页详情面板迁移而来） */
+    /** 派生当前密钥并写入文件日志 */
     fun deriveCurrentKey() {
         val deviceUid = uid ?: return
         viewModelScope.launch {
@@ -303,6 +311,13 @@ class DevOptionsViewModel(application: Application) : AndroidViewModel(applicati
                 }
 
                 val isSparks = checkIsSparks(entity, device)
+                val fixedKeys = if (isSparks) getStoredFixedKeys(entity, device) else emptyList()
+                if (isSparks && fixedKeys.isEmpty()) {
+                    _uiState.update {
+                        it.copy(findMyBroadcast = FindMyBroadcastState(error = "设备尚未同步固定密钥组，请先在配置页同步后再扫描"))
+                    }
+                    return@launch
+                }
 
                 val macs = withContext(Dispatchers.IO) {
                     val result = mutableSetOf<String>()
@@ -310,11 +325,6 @@ class DevOptionsViewModel(application: Application) : AndroidViewModel(applicati
                     macToSlot.clear()
 
                     if (isSparks) {
-                        val fixedKeys = getStoredFixedKeys(entity, device).ifEmpty {
-                            val count = entity?.fixedKeyCount ?: device?.fixedKeyCount ?: YuiTagProtocol.FINDMY_DEFAULT_KEYS
-                            CryptoUtils.generateFixedFindMyKeys(aesKey, count)
-                        }
-
                         for ((idx, k) in fixedKeys.withIndex()) {
                             val mac = CryptoUtils.deriveFindMyMac(k.publicKeyX)
                             result.add(mac)

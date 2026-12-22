@@ -23,7 +23,7 @@ data class YuiTagDevice(
     val productName: String = "",       // 产品名称
     val productModel: String = "",      // 产品型号
     val coreVersion: String = "",       // 核心版本 (0x2A28)
-    val serialNumber: String = "",      // 完整序列号 (24 位十六进制字符)
+    val serialNumber: String = "",      // 完整序列号 (12 位 hex)
     val lastSeen: Long = System.currentTimeMillis(),
     // 广播与网络配置
     val broadcastName: String = "",           // 设备广播名称

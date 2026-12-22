@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.reiyy.yuitag.data.local.toDomainModel
 import java.io.File
 import java.io.FileOutputStream
@@ -717,15 +719,17 @@ class DeviceRepository(
 
     // --- 数据迁移：从 SharedPreferences 迁移旧密钥到 Room ---
 
-    suspend fun migrateLegacyKeys(androidContext: android.content.Context) {
+    private val legacyKeysMigrationMutex = Mutex()
+
+    suspend fun migrateLegacyKeys(androidContext: android.content.Context) = legacyKeysMigrationMutex.withLock {
         val settingsPrefs = androidContext.getSharedPreferences("yuitag_settings", android.content.Context.MODE_PRIVATE)
-        if (settingsPrefs.getBoolean("legacy_keys_migrated", false)) return
+        if (settingsPrefs.getBoolean("legacy_keys_migrated", false)) return@withLock
 
         val prefs = androidContext.getSharedPreferences("yuitag_keys", android.content.Context.MODE_PRIVATE)
         val allKeys = prefs.all.filterKeys { it.startsWith("aes_") }
         if (allKeys.isEmpty()) {
             settingsPrefs.edit().putBoolean("legacy_keys_migrated", true).apply()
-            return
+            return@withLock
         }
 
         var migratedCount = 0
@@ -762,6 +766,17 @@ class DeviceRepository(
         FileLog.i("DB", "旧版密钥迁移完成: 共迁移 $migratedCount 条设备密钥")
         prefs.edit().clear().apply()
         settingsPrefs.edit().putBoolean("legacy_keys_migrated", true).apply()
+    }
+
+    /** [临时迁移工具 - 后续版本可整体移除] 短 UID 升级为完整 UID 后同步清理并刷新内存缓存 */
+    suspend fun onLegacyUidMigrated(oldUid: String, newUid: String) {
+        val oldBt = deviceRefs.remove(oldUid)
+        if (oldBt != null) {
+            deviceRefs.putIfAbsent(newUid, oldBt)
+        }
+        lastSeenWriteThrottle.remove(oldUid)
+        _scannedDevices.update { it - oldUid }
+        loadBoundKeysToCache()
     }
 
     // --- GATT FindSession 会话管理 ---

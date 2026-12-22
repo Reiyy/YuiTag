@@ -81,4 +81,8 @@ interface LocationDao {
 
     @Query("DELETE FROM location_history WHERE deviceUid = :deviceUid")
     suspend fun deleteByDeviceUid(deviceUid: String)
+
+    /** [临时迁移工具 - 后续版本可整体移除] 将旧短 UID 历史位置记录迁移至 12 位完整 UID（同时间戳冲突忽略） */
+    @Query("UPDATE OR IGNORE location_history SET deviceUid = :newUid WHERE deviceUid = :oldUid")
+    suspend fun migrateDeviceUid(oldUid: String, newUid: String): Int
 }

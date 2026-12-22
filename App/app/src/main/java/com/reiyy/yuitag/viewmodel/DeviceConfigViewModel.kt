@@ -164,7 +164,7 @@ class DeviceConfigViewModel(application: Application) : AndroidViewModel(applica
                         originalFindmyAdvInterval = param.findmyAdvInterval
                         originalFindmyAdvIntervalSupported = param.findmyAdvIntervalSupported
                     }.onFailure { e ->
-                        // PARAM read failure is non-fatal; keep cached values
+                        // PARAM 读取失败非致命，保留本地缓存
                         FileLog.w("ConfigVM", "连接读取PARAM配置失败: ${e.message}")
                         _uiState.update { it.copy(connectError = "连接失败，已显示本地缓存配置") }
                     }
@@ -176,7 +176,6 @@ class DeviceConfigViewModel(application: Application) : AndroidViewModel(applica
 
                 _uiState.update { it.copy(isConnecting = false) }
             } catch (e: Exception) {
-                // 读取异常写入日志并降级为错误提示
                 FileLog.e("ConfigVM", "连接读取异常: ${e.message}", e)
                 _uiState.update { it.copy(isConnecting = false, connectError = "读取配置异常: ${e.message}") }
             }
@@ -203,22 +202,18 @@ class DeviceConfigViewModel(application: Application) : AndroidViewModel(applica
         _uiState.update { it.copy(findmyEnabled = enabled) }
     }
 
-    /** 更新 Find My 轮换周期 */
     fun updateFindMyPeriodIndex(index: Int) {
         _uiState.update { it.copy(findmyPeriodIndex = index) }
     }
 
-    /** 更新常规广播信号强度 */
     fun updateTxPower(powerDbm: Int) {
         _uiState.update { it.copy(txPower = powerDbm) }
     }
 
-    /** 更新 Find My 广播信号强度 */
     fun updateFindMyTxPower(powerDbm: Int) {
         _uiState.update { it.copy(findmyTxPower = powerDbm) }
     }
 
-    /** 更新 Find My 广播间隔 */
     fun updateFindMyAdvInterval(ms: String) {
         val filtered = ms.filter { it.isDigit() }
         _uiState.update { it.copy(findmyAdvInterval = filtered) }
@@ -226,7 +221,6 @@ class DeviceConfigViewModel(application: Application) : AndroidViewModel(applica
 
     fun saveConfig(onSaved: () -> Unit) {
         val deviceUid = uid ?: return
-        // 防止重复提交
         if (_uiState.value.isSaving) return
         viewModelScope.launch {
             _uiState.update { it.copy(isSaving = true, saveError = null) }
@@ -309,9 +303,8 @@ class DeviceConfigViewModel(application: Application) : AndroidViewModel(applica
                 return@launch
             }
 
-            // 经由连接管理器建立/复用单一连接，所有写入按序执行
             val writeResult = repository.bleConnectionManager.withSession(deviceUid, bleDevice, aesKey) { session ->
-                // 逐字段写入，成功即更新数据库与本地快照
+                // 多字段变更优先用 0x70 TLV 批量写入，失败或单项时回退逐字段写入
                 val failedFields = mutableListOf<String>()
                 var timeSyncOk = true
                 var timeSyncAttempted = false
@@ -387,15 +380,13 @@ class DeviceConfigViewModel(application: Application) : AndroidViewModel(applica
                 if (gattFindmyChanged) {
                     var findmyOk = timeSyncOk
                     if (findmyEnabledSafe && !state.isSparks && !timeSyncAttempted) {
-                        val tsFrame = CryptoUtils.buildFindMyTimeSyncFrame(System.currentTimeMillis() / 1000, aesKey, session.nextSeq())
-                        if (!session.writeCmdAwait(tsFrame)) {
+                        if (!session.timeSync(System.currentTimeMillis() / 1000)) {
                             findmyOk = false
                             failedFields += "FindMy校时"
                         }
                     }
                     if (findmyOk) {
-                        val enFrame = CryptoUtils.buildFindMyEnableFrame(findmyEnabledSafe, aesKey, session.nextSeq())
-                        if (session.writeParamAwait(enFrame)) {
+                        if (session.writeFindMyEnable(findmyEnabledSafe)) {
                             repository.updateFindMyEnabled(deviceUid, findmyEnabledSafe)
                             originalFindmyEnabled = findmyEnabledSafe
                         } else {
@@ -404,24 +395,21 @@ class DeviceConfigViewModel(application: Application) : AndroidViewModel(applica
                     }
                 }
                 if (gattNormalChanged) {
-                    val frame = CryptoUtils.buildIntervalWriteFrame(intervalNormal, aesKey, session.nextSeq())
-                    if (session.writeParamAwait(frame)) {
+                    if (session.writeAdvInterval(intervalNormal, isFindMode = false)) {
                         originalAdvIntervalNormal = intervalNormal
                     } else {
                         failedFields += "正常广播间隔"
                     }
                 }
                 if (gattFindChanged) {
-                    val frame = CryptoUtils.buildFindIntervalWriteFrame(intervalFind, aesKey, session.nextSeq())
-                    if (session.writeParamAwait(frame)) {
+                    if (session.writeAdvInterval(intervalFind, isFindMode = true)) {
                         originalAdvIntervalFind = intervalFind
                     } else {
                         failedFields += "查找广播间隔"
                     }
                 }
                 if (gattPeriodChanged) {
-                    val frame = CryptoUtils.buildFindMyPeriodConfigFrame(findmyPeriodIndexSafe, aesKey, session.nextSeq())
-                    if (session.writeParamAwait(frame)) {
+                    if (session.writePeriodConfig(findmyPeriodIndexSafe)) {
                         repository.updateFindMyPeriod(deviceUid,
                             YuiTagProtocol.FindMyPeriod.fromIndex(findmyPeriodIndexSafe).seconds)
                         originalFindmyPeriodIndex = findmyPeriodIndexSafe
@@ -456,7 +444,6 @@ class DeviceConfigViewModel(application: Application) : AndroidViewModel(applica
                 failedFields
             }
 
-            // 连接失败
             if (writeResult.isFailure) {
                 _uiState.update { it.copy(isSaving = false, saveError = "连接设备失败，请靠近后重试") }
                 return@launch

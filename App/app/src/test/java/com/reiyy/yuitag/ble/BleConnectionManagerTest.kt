@@ -2,6 +2,7 @@ package com.reiyy.yuitag.ble
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -295,5 +296,118 @@ class BleConnectionManagerTest {
 
         assertEquals(0, coordinator.activeClosingCount())
         assertFalse(coordinator.isConnected(uid))
+    }
+
+    @Test
+    fun disconnect_thenDisconnectAndAwait_awaitsInFlightClosingSessionAndEmitsClosedOnce() = runBlocking {
+        val uid = "1234567890AB"
+        val session = FakeManagedSession(autoCompleteDisconnect = false)
+        val closedEvents = mutableListOf<String>()
+        val coordinator = BleConnectionManager.SessionCoordinator<FakeManagedSession>(
+            connector = { _, _, _ -> Result.success(session) },
+            onSessionClosed = { closedEvents.add(it) }
+        )
+
+        coordinator.connectForFind(uid, null, null).getOrThrow()
+        coordinator.disconnect(uid)
+        assertEquals(1, coordinator.activeClosingCount())
+        assertEquals(listOf(uid), closedEvents)
+
+        val awaitJob = async { coordinator.disconnectAndAwait(uid) }
+        delay(50)
+        assertFalse(awaitJob.isCompleted)
+
+        session.simulatePhysicalDisconnect()
+        awaitJob.await()
+
+        assertEquals(0, coordinator.activeClosingCount())
+        assertEquals(0, session.forceCloseCallCount)
+        assertEquals(listOf(uid), closedEvents)
+    }
+
+    @Test
+    fun disconnect_thenDisconnectAllAndAwait_forcesCloseOnTimeoutAndDrainsClosingQueue() = runBlocking {
+        val uid = "ABCDEF012345"
+        val session = FakeManagedSession(autoCompleteDisconnect = false)
+        val closedEvents = mutableListOf<String>()
+        val coordinator = BleConnectionManager.SessionCoordinator<FakeManagedSession>(
+            connector = { _, _, _ -> Result.success(session) },
+            onSessionClosed = { closedEvents.add(it) }
+        )
+
+        coordinator.connectForFind(uid, null, null).getOrThrow()
+        coordinator.disconnect(uid)
+        assertEquals(1, coordinator.activeClosingCount())
+
+        coordinator.disconnectAllAndAwait()
+
+        assertEquals(1, session.forceCloseCallCount)
+        assertEquals(0, coordinator.activeClosingCount())
+        assertEquals(listOf(uid), closedEvents)
+    }
+
+    @Test
+    fun disconnectIfIdle_whileWithSessionInFlight_defersUntilWithSessionCompletes() = runBlocking {
+        val uid = "223344556677"
+        val sessions = mutableListOf<FakeManagedSession>()
+        val closedEvents = mutableListOf<String>()
+        val coordinator = BleConnectionManager.SessionCoordinator<FakeManagedSession>(
+            connector = { _, _, _ ->
+                FakeManagedSession().also { sessions.add(it) }.let { Result.success(it) }
+            },
+            onSessionClosed = { closedEvents.add(it) }
+        )
+
+        // 先建立常驻持有连接
+        coordinator.setHeld(uid, true)
+        coordinator.connectForFind(uid, null, null).getOrThrow()
+        val session = sessions.single()
+
+        val inFlightStarted = CompletableDeferred<Unit>()
+        val allowFinish = CompletableDeferred<Unit>()
+        val job = async {
+            coordinator.withSession(uid, null, null) {
+                inFlightStarted.complete(Unit)
+                allowFinish.await()
+                "done"
+            }
+        }
+        inFlightStarted.await()
+
+        // 操作在途时触发 disconnectIfIdle：不得立即断连
+        coordinator.disconnectIfIdle(uid)
+        assertEquals(0, session.disconnectCallCount)
+        assertTrue(coordinator.isConnected(uid))
+        assertFalse(coordinator.isHeld(uid))
+
+        // 操作退出后自动断连
+        allowFinish.complete(Unit)
+        assertEquals("done", job.await().getOrThrow())
+        assertEquals(1, session.disconnectCallCount)
+        assertFalse(coordinator.isConnected(uid))
+        assertEquals(0, coordinator.activeClosingCount())
+        assertEquals(listOf(uid), closedEvents)
+    }
+
+    @Test
+    fun disconnectIfIdle_whenIdle_disconnectsImmediately() = runBlocking {
+        val uid = "334455667788"
+        val session = FakeManagedSession()
+        val closedEvents = mutableListOf<String>()
+        val coordinator = BleConnectionManager.SessionCoordinator<FakeManagedSession>(
+            connector = { _, _, _ -> Result.success(session) },
+            onSessionClosed = { closedEvents.add(it) }
+        )
+
+        coordinator.setHeld(uid, true)
+        coordinator.connectForFind(uid, null, null).getOrThrow()
+
+        coordinator.disconnectIfIdle(uid)
+
+        assertEquals(1, session.disconnectCallCount)
+        assertFalse(coordinator.isConnected(uid))
+        assertFalse(coordinator.isHeld(uid))
+        assertEquals(0, coordinator.activeClosingCount())
+        assertEquals(listOf(uid), closedEvents)
     }
 }

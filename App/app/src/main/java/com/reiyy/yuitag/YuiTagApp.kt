@@ -36,9 +36,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.compose.rememberNavController
 import com.reiyy.yuitag.data.DeviceRepository
+import com.reiyy.yuitag.data.LegacyUidMigrationTool
 import com.reiyy.yuitag.ui.navigation.YuiTagNavGraph
+import com.reiyy.yuitag.ui.screens.LegacyUidMigrationScreen
 import com.reiyy.yuitag.util.hasBlePermissions
 import com.reiyy.yuitag.util.isBluetoothEnabled
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun YuiTagApp(
@@ -56,6 +60,10 @@ fun YuiTagApp(
     var permissionDenied by remember { mutableStateOf(false) }
     // 权限请求进行中标记，避免与蓝牙状态效应产生竞态
     var permissionRequestInFlight by remember { mutableStateOf(false) }
+
+    // [临时迁移工具 - 后续版本可整体移除] 启动前置检查是否存在旧版 4 位短 UID 记录
+    var legacyUidCheckDone by remember { mutableStateOf(false) }
+    var showStartupUidMigration by remember { mutableStateOf(false) }
 
     // 首次进入时检查并请求权限
     LaunchedEffect(Unit) {
@@ -149,15 +157,41 @@ fun YuiTagApp(
             )
         }
         else -> {
-            val prefs = context.getSharedPreferences("yuitag_settings", Context.MODE_PRIVATE)
-            val liteMode = prefs.getBoolean("lite_mode_enabled", false)
-            YuiTagNavGraph(navController = navController, repository = repository, liteMode = liteMode)
+            // [临时迁移工具 - 后续版本可整体移除] 在挂载主页导航图及扫描之前拦截检查短 UID 存量数据
+            LaunchedEffect(Unit) {
+                if (!legacyUidCheckDone) {
+                    val hasLegacy = withContext(Dispatchers.IO) {
+                        repository.migrateLegacyKeys(context)
+                        LegacyUidMigrationTool.hasLegacyDevices(context)
+                    }
+                    showStartupUidMigration = hasLegacy
+                    legacyUidCheckDone = true
+                }
+            }
+
+            when {
+                !legacyUidCheckDone -> {
+                    PermissionLoadingScreen("正在检查设备数据...")
+                }
+                showStartupUidMigration -> {
+                    LegacyUidMigrationScreen(
+                        repository = repository,
+                        isStartupIntercept = true,
+                        onFinish = { showStartupUidMigration = false }
+                    )
+                }
+                else -> {
+                    val prefs = context.getSharedPreferences("yuitag_settings", Context.MODE_PRIVATE)
+                    val liteMode = prefs.getBoolean("lite_mode_enabled", false)
+                    YuiTagNavGraph(navController = navController, repository = repository, liteMode = liteMode)
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun PermissionLoadingScreen() {
+private fun PermissionLoadingScreen(message: String = "正在检查权限...") {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -166,7 +200,7 @@ private fun PermissionLoadingScreen() {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = "正在检查权限...",
+            text = message,
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

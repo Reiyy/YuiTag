@@ -13,8 +13,7 @@ import java.io.RandomAccessFile
 
 @Database(
     entities = [DeviceEntity::class, LocationEntity::class, NotificationEntity::class],
-    // ⚠️ 数据库升级规范：实体字段变动时必须递增此版本号，严禁在当前版本硬改！
-    // 后续升级示例（v5 -> v6）：version = 6, autoMigrations = [AutoMigration(from = 5, to = 6)]
+    // ⚠️ 数据库升级规范：实体字段变动时必须递增此版本号并声明 AutoMigration，严禁在当前版本硬改
     version = 7,
     autoMigrations = [
         androidx.room.AutoMigration(from = 2, to = 3),
@@ -39,10 +38,7 @@ abstract class YuiTagDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: YuiTagDatabase? = null
 
-        /**
-         * 手动迁移实例（作为 AutoMigration 的参考/显式后备）：
-         * 为 devices 表补充 coreVersion 字段
-         */
+        // 手动迁移回退（与 AutoMigration 互补）
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 FileLog.i("DB", "执行数据库手动迁移: v1 -> v2 (ADD COLUMN coreVersion)")
@@ -50,9 +46,6 @@ abstract class YuiTagDatabase : RoomDatabase() {
             }
         }
 
-        /**
-         * 手动迁移实例：为 devices 表补充 separationAlertEnabled 字段
-         */
         val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 FileLog.i("DB", "执行数据库手动迁移: v2 -> v3 (ADD COLUMN separationAlertEnabled)")
@@ -60,9 +53,6 @@ abstract class YuiTagDatabase : RoomDatabase() {
             }
         }
 
-        /**
-         * 手动迁移实例：为 devices 表补充 txPower 与 findmyTxPower 字段
-         */
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 FileLog.i("DB", "执行数据库手动迁移: v3 -> v4 (ADD COLUMN txPower, findmyTxPower)")
@@ -71,9 +61,6 @@ abstract class YuiTagDatabase : RoomDatabase() {
             }
         }
 
-        /**
-         * 手动迁移实例：新增 notifications 表与索引
-         */
         val MIGRATION_4_5 = object : Migration(4, 5) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 FileLog.i("DB", "执行数据库手动迁移: v4 -> v5 (CREATE TABLE notifications)")
@@ -98,9 +85,6 @@ abstract class YuiTagDatabase : RoomDatabase() {
             }
         }
 
-        /**
-         * 手动迁移实例：为 devices 表补充 fixedKeysJson 与 fixedKeyCount 字段
-         */
         val MIGRATION_5_6 = object : Migration(5, 6) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 FileLog.i("DB", "执行数据库手动迁移: v5 -> v6 (ADD COLUMN fixedKeysJson, fixedKeyCount)")
@@ -109,9 +93,6 @@ abstract class YuiTagDatabase : RoomDatabase() {
             }
         }
 
-        /**
-         * 手动迁移实例：为 devices 表补充 findmyAdvInterval 字段
-         */
         val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 FileLog.i("DB", "执行数据库手动迁移: v6 -> v7 (ADD COLUMN findmyAdvInterval)")

@@ -13,7 +13,7 @@ import kotlinx.coroutines.withContext
 /**
  * 蓝牙连接管理器 — 统一管理 FindSession 生命周期。
  *
- * BG22 固件仅支持单条 BLE 连接，因此：
+ * Tag 固件仅支持单条 BLE 连接，因此：
  *  - 任何新连接建立前会先断开既有会话，并等待 BLE 协议栈确认物理断开；
  *  - 提供两类访问方式：
  *      · withSession  —— 临时操作（读配置/写配置/解绑/响铃兜底等），仅当无常驻持有且无其他并发临时操作时自动释放；
@@ -40,7 +40,7 @@ class BleConnectionManager(private val gattClient: BleGattClient) {
         private val heldCounts = HashMap<String, Int>()
         private val activeUseCounts = HashMap<String, Int>()
         private val ephemeralSessions = HashSet<S>()
-        private val closingSessions = HashSet<S>()
+        private val closingSessions = HashMap<S, String>()
         private val findPageActiveUids = HashSet<String>()
         private val heldUids = HashSet<String>()
         private val connectMutex = Mutex()
@@ -177,7 +177,7 @@ class BleConnectionManager(private val gattClient: BleGattClient) {
                         if (sessions[uid] === session) {
                             sessions.remove(uid)
                         }
-                        closingSessions.add(session)
+                        closingSessions[session] = uid
                         session
                     } else {
                         null
@@ -198,10 +198,42 @@ class BleConnectionManager(private val gattClient: BleGattClient) {
                 heldUids.remove(uid)
                 if (removed != null) {
                     ephemeralSessions.remove(removed)
-                    closingSessions.add(removed)
+                    closingSessions[removed] = uid
                 }
                 removed
             } ?: return
+
+            session.addDisconnectListener {
+                synchronized(leaseLock) {
+                    closingSessions.remove(session)
+                }
+            }
+            try { session.disconnect() } catch (_: Exception) {}
+            onSessionClosed(uid)
+        }
+
+        /**
+         * 温和释放指定设备：清除常驻持有标记；
+         * 若查找页活跃或正有 withSession 在途，则降级为临时会话待所有使用者退出后自动断开；
+         * 仅在空闲无租约时立即断开，避免后台超时或切列表时掐断正在执行的读写请求。
+         */
+        fun disconnectIfIdle(uid: String) {
+            val session = synchronized(leaseLock) {
+                heldCounts.remove(uid)
+                heldUids.remove(uid)
+                if (findPageActiveUids.contains(uid)) {
+                    return
+                }
+                val live = sessions[uid] ?: return
+                if ((activeUseCounts[uid] ?: 0) > 0) {
+                    ephemeralSessions.add(live)
+                    return
+                }
+                sessions.remove(uid)
+                ephemeralSessions.remove(live)
+                closingSessions[live] = uid
+                live
+            }
 
             session.addDisconnectListener {
                 synchronized(leaseLock) {
@@ -224,11 +256,23 @@ class BleConnectionManager(private val gattClient: BleGattClient) {
                 heldUids.remove(uid)
                 if (removed != null) {
                     ephemeralSessions.remove(removed)
-                    closingSessions.add(removed)
+                    closingSessions[removed] = uid
                 }
                 removed
-            } ?: return
-            closeDetachedSessionAndAwait(uid, session)
+            }
+            if (session != null) {
+                closeDetachedSessionAndAwait(uid, session)
+            }
+            val inFlightForUid = synchronized(leaseLock) {
+                closingSessions.entries.filter { it.value == uid }.map { it.key }
+            }
+            for (s in inFlightForUid) {
+                awaitClosingSession(s)
+            }
+        }
+
+        suspend fun disconnectAllAndAwait() = connectMutex.withLock {
+            disconnectAllAndAwaitUnlocked()
         }
 
         private suspend fun connectInternal(
@@ -291,9 +335,8 @@ class BleConnectionManager(private val gattClient: BleGattClient) {
             result
         }
 
-        private suspend fun closeDetachedSessionAndAwait(uid: String, session: S) {
+        private suspend fun awaitClosingSession(session: S) {
             try {
-                try { session.disconnect() } catch (_: Exception) {}
                 if (!session.awaitDisconnected(1500)) {
                     session.forceClose()
                 }
@@ -302,6 +345,11 @@ class BleConnectionManager(private val gattClient: BleGattClient) {
                     closingSessions.remove(session)
                 }
             }
+        }
+
+        private suspend fun closeDetachedSessionAndAwait(uid: String, session: S) {
+            try { session.disconnect() } catch (_: Exception) {}
+            awaitClosingSession(session)
             onSessionClosed(uid)
         }
 
@@ -310,17 +358,9 @@ class BleConnectionManager(private val gattClient: BleGattClient) {
             for (targetUid in targets) {
                 disconnectAndAwait(targetUid)
             }
-            val inFlight = synchronized(leaseLock) { closingSessions.toList() }
+            val inFlight = synchronized(leaseLock) { closingSessions.keys.toList() }
             for (s in inFlight) {
-                try {
-                    if (!s.awaitDisconnected(1500)) {
-                        s.forceClose()
-                    }
-                } finally {
-                    synchronized(leaseLock) {
-                        closingSessions.remove(s)
-                    }
-                }
+                awaitClosingSession(s)
             }
         }
     }
@@ -339,7 +379,6 @@ class BleConnectionManager(private val gattClient: BleGattClient) {
     /** 标记查找页是否正在使用该设备会话（进入查找页置位，退出查找页清除） */
     fun setFindPageActive(uid: String, active: Boolean) = coordinator.setFindPageActive(uid, active)
 
-    /** 查找页是否正在使用该设备会话 */
     fun isFindPageActive(uid: String): Boolean = coordinator.isFindPageActive(uid)
 
     /** 标记该设备会话是否处于常驻持有状态（如进入主页详情时置位，彻底关闭详情时清除） */
@@ -349,7 +388,6 @@ class BleConnectionManager(private val gattClient: BleGattClient) {
 
     fun getSession(uid: String): FindSession? = coordinator.getSession(uid)
 
-    /** 查询指定设备当前是否存在活跃且未断开的 GATT 会话 */
     fun isConnected(uid: String): Boolean = coordinator.isConnected(uid)
 
     // --- 建连与会话持有 ---
@@ -390,11 +428,18 @@ class BleConnectionManager(private val gattClient: BleGattClient) {
     /** 断开指定设备会话（立即移除映射避免残留复用，物理断开由回调清理）。 */
     fun disconnect(uid: String) = coordinator.disconnect(uid)
 
-    /** 断开所有会话（异步，fire-and-forget）。 */
+    /** 温和释放：空闲立即断开；若正在执行 withSession 则降级为临时租约并在操作完成后自动断开。 */
+    fun disconnectIfIdle(uid: String) = coordinator.disconnectIfIdle(uid)
+
     fun disconnectAll() = coordinator.disconnectAll()
 
     /**
      * 断开指定会话并等待物理断开确认；超时未确认则强制关闭 gatt 兜底。
      */
     suspend fun disconnectAndAwait(uid: String) = coordinator.disconnectAndAwait(uid)
+
+    /**
+     * 互斥排空所有活跃会话与在途关闭连接并等待物理断开确认。
+     */
+    suspend fun disconnectAllAndAwait() = coordinator.disconnectAllAndAwait()
 }

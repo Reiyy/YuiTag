@@ -1,5 +1,7 @@
 package com.reiyy.yuitag.ui.screens
 
+import android.content.Context
+import android.content.ContextWrapper
 import android.widget.Toast
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -78,6 +80,7 @@ import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.reiyy.yuitag.data.FindMyQueryService
@@ -306,7 +309,9 @@ fun MapMainScreen(
         }
     }
 
-    // 生命周期管理
+    // 生命周期管理（路由失焦停扫描，宿主 Activity 退后台才触发 60 秒断连）
+    val activityLifecycleOwner = remember(context) { context.findActivityLifecycleOwner() }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -317,6 +322,20 @@ fun MapMainScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    DisposableEffect(activityLifecycleOwner) {
+        val owner = activityLifecycleOwner
+        if (owner == null) return@DisposableEffect onDispose {}
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.onAppForeground()
+                Lifecycle.Event.ON_STOP -> viewModel.onAppBackground()
+                else -> {}
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
@@ -759,4 +778,10 @@ fun MapMainScreen(
             )
         }
     }
+}
+
+internal tailrec fun Context.findActivityLifecycleOwner(): LifecycleOwner? = when (this) {
+    is LifecycleOwner -> this
+    is ContextWrapper -> baseContext.findActivityLifecycleOwner()
+    else -> null
 }
