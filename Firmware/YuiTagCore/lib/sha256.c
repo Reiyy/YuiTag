@@ -136,7 +136,10 @@ void sha256(const uint8_t *data, size_t len, uint8_t hash[SHA256_HASH_LEN])
     sha256_final(&ctx, hash);
 }
 
-void hmac_sha256_key16(const uint8_t key[16], const uint8_t *data, size_t len, uint8_t out[SHA256_HASH_LEN])
+void hmac_sha256_key16_prefix(const uint8_t key[16],
+                              const uint8_t *prefix, size_t prefixLen,
+                              const uint8_t *data, size_t len,
+                              uint8_t out[SHA256_HASH_LEN])
 {
     uint8_t inner[SHA256_HASH_LEN];
     sha256_ctx_t ctx;
@@ -148,6 +151,9 @@ void hmac_sha256_key16(const uint8_t key[16], const uint8_t *data, size_t len, u
     memset(ctx.buf + 16, 0x36, SHA256_BLOCK_SIZE - 16);
     ctx.count = SHA256_BLOCK_SIZE;
     sha256_transform(&ctx);
+    if (prefixLen > 0 && prefix != NULL) {
+        sha256_update(&ctx, prefix, prefixLen);
+    }
     if (len > 0 && data != NULL) {
         sha256_update(&ctx, data, len);
     }
@@ -165,4 +171,9 @@ void hmac_sha256_key16(const uint8_t key[16], const uint8_t *data, size_t len, u
 
     memset(inner, 0, sizeof(inner));
     memset(&ctx, 0, sizeof(ctx));
+}
+
+void hmac_sha256_key16(const uint8_t key[16], const uint8_t *data, size_t len, uint8_t out[SHA256_HASH_LEN])
+{
+    hmac_sha256_key16_prefix(key, NULL, 0, data, len, out);
 }

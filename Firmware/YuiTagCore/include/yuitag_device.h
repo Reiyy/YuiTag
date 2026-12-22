@@ -34,6 +34,11 @@ typedef struct {
     bool     isBound;
     bool     waitingVerify;
 
+    // ---- 连接级防重放状态 (仅 RAM) ----
+    uint8_t  connNonce[V2_CONN_NONCE_LEN];
+    uint8_t  lastRxSeq;
+    bool     nonceReady;
+
     // ---- 运行时状态与参数 ----
     bool     connected;
     bool     ringActive;
@@ -44,7 +49,6 @@ typedef struct {
 #endif
     uint16_t advInterval;
     uint16_t findModeInterval;
-    uint16_t savedAdvInterval;
     uint16_t findmyAdvInterval;
     uint8_t  batteryLevel;
     int8_t   txPower;
@@ -64,7 +68,14 @@ typedef struct {
     bool     pendingAdvRefresh;
     bool     pendingConnParamReset;
     bool     pendingFindmyChange;
+    bool     pendingFindmyTxPower;
+    bool     pendingFindmyInterval;
 } YuiTagDevice;
+
+static inline uint16_t yuitag_device_effective_adv_interval(const YuiTagDevice *dev)
+{
+    return (dev->isBound && dev->findModeActive) ? dev->findModeInterval : dev->advInterval;
+}
 
 // ---- 生命周期 ----
 void yuitag_device_init(YuiTagDevice *dev, const uint8_t mac[6]);

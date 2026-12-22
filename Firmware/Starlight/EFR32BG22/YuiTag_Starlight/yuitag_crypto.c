@@ -34,7 +34,9 @@ bool platform_crypto_sha256(const uint8_t *in, size_t len, uint8_t out[32])
     return (status == PSA_SUCCESS && hashLen == 32);
 }
 
-bool platform_crypto_hmac_sha256(const uint8_t key[16], const uint8_t *in, size_t len, uint8_t out[32])
+bool platform_crypto_hmac_sha256(const uint8_t key[16],
+                                 const uint8_t *prefix, size_t prefixLen,
+                                 const uint8_t *in, size_t len, uint8_t out[32])
 {
     uint8_t pad[64];
     uint8_t inner[32];
@@ -49,6 +51,9 @@ bool platform_crypto_hmac_sha256(const uint8_t key[16], const uint8_t *in, size_
     psa_status_t status = psa_hash_setup(&op, PSA_ALG_SHA_256);
     if (status == PSA_SUCCESS) {
         status = psa_hash_update(&op, pad, sizeof(pad));
+    }
+    if (status == PSA_SUCCESS && prefixLen > 0 && prefix != NULL) {
+        status = psa_hash_update(&op, prefix, prefixLen);
     }
     if (status == PSA_SUCCESS && len > 0 && in != NULL) {
         status = psa_hash_update(&op, in, len);

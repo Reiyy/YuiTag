@@ -12,6 +12,7 @@
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/bluetooth/conn.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/kernel.h>
@@ -63,6 +64,8 @@ static K_THREAD_STACK_DEFINE(s_bind_crypto_stack, BIND_CRYPTO_STACK_SIZE);
 static struct k_work_q s_bind_crypto_wq;
 static struct k_work s_bind_crypto_work;
 static uint8_t s_peer_pubkey[ECDH_PUBKEY_LEN];
+static atomic_t s_conn_gen = ATOMIC_INIT(0);
+static atomic_val_t s_bind_req_gen = 0;
 
 // ============================================================
 // CCCD 特征通知使能状态变更回调
@@ -94,7 +97,10 @@ static void ccc_param_changed(const struct bt_gatt_attr *attr, uint16_t value)
 static void notify_by_uuid(const struct bt_uuid *uuid,
                            const uint8_t *data, size_t len)
 {
-    if (!g_conn) {
+    unsigned int key = irq_lock();
+    struct bt_conn *conn = (g_connected && g_conn) ? bt_conn_ref(g_conn) : NULL;
+    irq_unlock(key);
+    if (!conn) {
         return;
     }
 
@@ -106,15 +112,18 @@ static void notify_by_uuid(const struct bt_uuid *uuid,
     } else if (!bt_uuid_cmp(uuid, YUITAG_UUID_PARAM)) {
         ccc_enabled = g_cccd_param;
     } else {
+        bt_conn_unref(conn);
         return;
     }
 
     if (!ccc_enabled) {
+        bt_conn_unref(conn);
         return;
     }
 
-    uint16_t mtu = bt_gatt_get_mtu(g_conn);
-    if (len > (size_t)(mtu - 3)) {
+    uint16_t mtu = bt_gatt_get_mtu(conn);
+    if ((size_t)mtu < 3U + len) {
+        bt_conn_unref(conn);
         return;
     }
 
@@ -126,7 +135,8 @@ static void notify_by_uuid(const struct bt_uuid *uuid,
         .func = NULL,
         .user_data = NULL,
     };
-    bt_gatt_notify_cb(g_conn, &params);
+    bt_gatt_notify_cb(conn, &params);
+    bt_conn_unref(conn);
 }
 
 static void send_notify_by_ch(yuitag_notify_ch_t ch, const uint8_t *data, size_t len)
@@ -153,35 +163,70 @@ static void bind_crypto_work_handler(struct k_work *work)
 {
     (void)work;
 
-    if (!g_conn) {
-        g_dev->pendingBindAbort = true;
-        app_proceed();
+    unsigned int key = irq_lock();
+    atomic_val_t req_gen = s_bind_req_gen;
+    struct bt_conn *conn = (g_connected && g_conn && atomic_get(&s_conn_gen) == req_gen)
+                           ? bt_conn_ref(g_conn) : NULL;
+    bool now_connected = g_connected;
+    irq_unlock(key);
+
+    if (!conn) {
+        if (!now_connected && g_dev && !g_dev->isBound) {
+            g_dev->pendingBindAbort = true;
+            app_proceed();
+        }
         return;
     }
 
     uint8_t tagPubKey[ECDH_PUBKEY_LEN];
     size_t pubKeyLen = 0;
 
-    if (!yuitag_device_bind_process_peer_key(g_dev, s_peer_pubkey, ECDH_PUBKEY_LEN,
-                                              tagPubKey, &pubKeyLen)) {
-        uint8_t fail = STATUS_FAILED;
-        notify_by_uuid(YUITAG_UUID_BIND, &fail, 1);
-        g_dev->pendingBindAbort = true;
-        app_proceed();
+    bool ok = yuitag_device_bind_process_peer_key(g_dev, s_peer_pubkey, ECDH_PUBKEY_LEN,
+                                                  tagPubKey, &pubKeyLen);
+
+    key = irq_lock();
+    bool same_conn = g_connected && (g_conn == conn) && (atomic_get(&s_conn_gen) == req_gen);
+    now_connected = g_connected;
+    irq_unlock(key);
+
+    if (!same_conn) {
+        bt_conn_unref(conn);
+        if (g_dev && !g_dev->isBound) {
+            if (!now_connected) {
+                g_dev->pendingBindAbort = true;
+                app_proceed();
+            } else {
+                // 已快速建立新连接：仅清除旧会话遗留的 waitingVerify 与临时 AESKey，保留新连接的 ECDH 密钥对
+                g_dev->waitingVerify = false;
+                yuitag_crypto_clear_aes_key();
+            }
+        }
         return;
     }
 
-    if (pubKeyLen > (size_t)(bt_gatt_get_mtu(g_conn) - 3)) {
-        platform_log("[BIND] MTU too small for pubkey (%d bytes, MTU=%u)",
-                     pubKeyLen, bt_gatt_get_mtu(g_conn));
+    if (!ok) {
         uint8_t fail = STATUS_FAILED;
         notify_by_uuid(YUITAG_UUID_BIND, &fail, 1);
         g_dev->pendingBindAbort = true;
         app_proceed();
+        bt_conn_unref(conn);
+        return;
+    }
+
+    uint16_t mtu = bt_gatt_get_mtu(conn);
+    if ((size_t)mtu < 3U + pubKeyLen) {
+        platform_log("[BIND] MTU too small for pubkey (%d bytes, MTU=%u)",
+                     pubKeyLen, mtu);
+        uint8_t fail = STATUS_FAILED;
+        notify_by_uuid(YUITAG_UUID_BIND, &fail, 1);
+        g_dev->pendingBindAbort = true;
+        app_proceed();
+        bt_conn_unref(conn);
         return;
     }
 
     notify_by_uuid(YUITAG_UUID_BIND, tagPubKey, pubKeyLen);
+    bt_conn_unref(conn);
     platform_log("[BIND] Sent Tag pubkey (%d bytes)", pubKeyLen);
 }
 
@@ -236,9 +281,10 @@ static ssize_t write_bind(struct bt_conn *conn, const struct bt_gatt_attr *attr,
         return len;
     }
 
-    // 标记绑定中，将 ECDH 计算提交至大栈独立工作队列执行
+    // 标记绑定中，记录当前连接代数并将 ECDH 计算提交至大栈独立工作队列执行
     g_dev->waitingVerify = true;
     memcpy(s_peer_pubkey, buf, ECDH_PUBKEY_LEN);
+    s_bind_req_gen = atomic_get(&s_conn_gen);
     k_work_submit_to_queue(&s_bind_crypto_wq, &s_bind_crypto_work);
     return len;
 }
@@ -282,7 +328,8 @@ static ssize_t write_param(struct bt_conn *conn, const struct bt_gatt_attr *attr
         send_notify_by_ch(resp.channel, resp.data, resp.len);
     }
 
-    if (g_dev->pendingParamSave || g_dev->pendingAdvRefresh || g_dev->pendingFindmyChange) {
+    if (g_dev->pendingParamSave || g_dev->pendingAdvRefresh || g_dev->pendingFindmyChange ||
+        g_dev->pendingFindmyTxPower || g_dev->pendingFindmyInterval) {
         app_proceed();
     }
     yuitag_ble_update_param_value(g_dev);
@@ -422,7 +469,6 @@ static void set_adv_tx_power(int8_t power_dbm)
 /* 字段布局由 YuiTagCore yuitag_adv 统一构造, 此处仅映射至 Zephyr bt_data */
 static void start_advertising(YuiTagDevice *dev, bool connectable)
 {
-    /* 主广播包字段段 (flags + 厂商数据 + [debug]诊断) */
     uint8_t adStorage[32];
     yuitag_adv_seg_t adSegs[4];
     size_t adSegCount = yuitag_adv_build(dev, adSegs, ARRAY_SIZE(adSegs),
@@ -442,7 +488,6 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
         adLen++;
     }
 
-    /* 扫描响应包: 完整设备名称 */
     uint8_t sdStorage[DEVICE_NAME_MAX_LEN + 1];
     yuitag_adv_seg_t sdSegs[1];
     size_t sdSegCount = yuitag_adv_build_scan_rsp(dev, sdSegs, ARRAY_SIZE(sdSegs),
@@ -457,7 +502,8 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
         sdLen = 1;
     }
 
-    uint32_t units = ((uint32_t)dev->advInterval * 8U) / 5U;
+    uint16_t effInterval = yuitag_device_effective_adv_interval(dev);
+    uint32_t units = ((uint32_t)effInterval * 8U) / 5U;
     uint32_t opt = BT_LE_ADV_OPT_USE_IDENTITY;
     opt |= connectable ? BT_LE_ADV_OPT_CONN : BT_LE_ADV_OPT_SCANNABLE;
     struct bt_le_adv_param param = BT_LE_ADV_PARAM_INIT(opt, units, units, NULL);
@@ -473,7 +519,7 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
 
     g_adv_failed = false;
     platform_log("[ADV] Mode=%s connectable=%d interval=%dms txPower=%d",
-                 dev->isBound ? "Normal" : "Initial", connectable, dev->advInterval, dev->txPower);
+                 dev->isBound ? "Normal" : "Initial", connectable, effInterval, dev->txPower);
 }
 
 void yuitag_ble_update_advertising(YuiTagDevice *dev, bool rebuild_data)
@@ -530,8 +576,15 @@ static void connected(struct bt_conn *conn, uint8_t err)
         return;
     }
 
+    unsigned int key = irq_lock();
+    struct bt_conn *stale_conn = g_conn;
+    atomic_inc(&s_conn_gen);
     g_conn = bt_conn_ref(conn);
     g_connected = true;
+    irq_unlock(key);
+    if (stale_conn) {
+        bt_conn_unref(stale_conn);
+    }
     g_conn_start_ms = platform_millis();
     g_conn_param_updated = false;
     g_cccd_bind = g_cccd_cmd = g_cccd_param = false;
@@ -543,7 +596,7 @@ static void connected(struct bt_conn *conn, uint8_t err)
         k_work_reschedule(&s_conn_param_work, K_MSEC(CONN_PARAM_DELAY_MS));
     }
 
-    /* 连接建立后延迟 30ms 重新配置不可连接广播，避开 BT_RX 协议栈清理竞态 */
+    /* 延迟 30ms 重配为仅可扫描广播，避开 BT_RX 清理竞态 */
     k_work_reschedule(&s_adv_refresh_work, K_MSEC(30));
 
     platform_log("[CONN] Connected");
@@ -554,11 +607,15 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
     (void)reason;
     k_work_cancel_delayable(&s_conn_param_work);
 
-    if (g_conn) {
-        bt_conn_unref(g_conn);
-        g_conn = NULL;
-    }
+    unsigned int key = irq_lock();
+    atomic_inc(&s_conn_gen);
+    struct bt_conn *old_conn = g_conn;
+    g_conn = NULL;
     g_connected = false;
+    irq_unlock(key);
+    if (old_conn) {
+        bt_conn_unref(old_conn);
+    }
     g_cccd_bind = g_cccd_cmd = g_cccd_param = false;
 
     yuitag_device_on_disconnected(g_dev);

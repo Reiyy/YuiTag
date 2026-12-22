@@ -24,9 +24,11 @@ void yuitag_crypto_uid_to_hex_str(const uint8_t uid[UID_LEN], char *buf, size_t 
 // 由 MAC 构造 8 字节 Bluetooth System ID (EUI-64: 前3字节MAC逆序 + 0xFF,0xFE + 后3字节MAC逆序)
 void yuitag_crypto_make_system_id(const uint8_t mac[6], uint8_t out[8]);
 
-// ---- HMAC-SHA256 截断认证标签 (4 字节) ----
-bool yuitag_crypto_hmac_tag4(const uint8_t *data, size_t len, uint8_t tagOut[V2_TAG_LEN]);
-bool yuitag_crypto_verify_hmac_tag4(const uint8_t *data, size_t len, const uint8_t expectedTag[V2_TAG_LEN]);
+// ---- HMAC-SHA256 截断认证标签 (4 字节, 绑定连接级挑战字 ConnNonce) ----
+bool yuitag_crypto_hmac_tag4(const uint8_t *nonce, size_t nonceLen,
+                             const uint8_t *data, size_t len, uint8_t tagOut[V2_TAG_LEN]);
+bool yuitag_crypto_verify_hmac_tag4(const uint8_t *nonce, size_t nonceLen,
+                                    const uint8_t *data, size_t len, const uint8_t expectedTag[V2_TAG_LEN]);
 
 // ---- AES-128-CTR 会话密钥管理与加解密 ----
 void yuitag_crypto_set_aes_key(const uint8_t key[AES_KEY_LEN]);

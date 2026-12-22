@@ -84,15 +84,16 @@ void yuitag_crypto_make_system_id(const uint8_t mac[6], uint8_t out[8])
 }
 
 // ============================================================
-// HMAC-SHA256 截断认证标签 (4 字节)
+// HMAC-SHA256 截断认证标签 (4 字节, 前置连接级 ConnNonce)
 // ============================================================
-bool yuitag_crypto_hmac_tag4(const uint8_t *data, size_t len, uint8_t tagOut[V2_TAG_LEN])
+bool yuitag_crypto_hmac_tag4(const uint8_t *nonce, size_t nonceLen,
+                             const uint8_t *data, size_t len, uint8_t tagOut[V2_TAG_LEN])
 {
-    if (!s_aesKeyReady || !data || !tagOut) {
+    if (!s_aesKeyReady || !nonce || nonceLen != V2_CONN_NONCE_LEN || !data || !tagOut) {
         return false;
     }
     uint8_t mac[SHA256_HASH_LEN];
-    bool ok = platform_crypto_hmac_sha256(s_aesKeyRaw, data, len, mac);
+    bool ok = platform_crypto_hmac_sha256(s_aesKeyRaw, nonce, nonceLen, data, len, mac);
     if (ok) {
         memcpy(tagOut, mac, V2_TAG_LEN);
     }
@@ -100,13 +101,14 @@ bool yuitag_crypto_hmac_tag4(const uint8_t *data, size_t len, uint8_t tagOut[V2_
     return ok;
 }
 
-bool yuitag_crypto_verify_hmac_tag4(const uint8_t *data, size_t len, const uint8_t expectedTag[V2_TAG_LEN])
+bool yuitag_crypto_verify_hmac_tag4(const uint8_t *nonce, size_t nonceLen,
+                                    const uint8_t *data, size_t len, const uint8_t expectedTag[V2_TAG_LEN])
 {
     if (!expectedTag) {
         return false;
     }
     uint8_t calc[V2_TAG_LEN];
-    if (!yuitag_crypto_hmac_tag4(data, len, calc)) {
+    if (!yuitag_crypto_hmac_tag4(nonce, nonceLen, data, len, calc)) {
         return false;
     }
     uint8_t diff = 0;

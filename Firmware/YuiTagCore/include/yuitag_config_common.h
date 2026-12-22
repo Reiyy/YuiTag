@@ -5,9 +5,9 @@
 // Platform-specific values (FW_VERSION, HW_VERSION, MODEL_NUMBER, DEVICE_NAME_PREFIX)
 // must be defined in each platform's yuitag_config.h BEFORE including this file.
 //
-// Compile switch: IS_SPARKS
-//   Defined    -> Sparks (no FindMy, no ECDH, no OTA)
-//   Undefined  -> Starlight (FindMy + ECDH + OTA)
+// 编译开关: IS_SPARKS
+//   Defined   -> Sparks (固定密钥 FindMy，无 ECDH，无 OTA)
+//   Undefined -> Starlight (动态密钥 FindMy + ECDH + OTA)
 
 #include <stdint.h>
 #include <stddef.h>
@@ -75,6 +75,7 @@
 #define YUITAG_CORE_VERSION         "1.1.0"
 
 // ---- Command IDs ----
+#define CMD_GET_NONCE               0x05
 #define CMD_HEARTBEAT               0x06
 #define CMD_RING                    0x07
 #define CMD_FIND_MODE               0x4F
@@ -123,6 +124,7 @@
 // ---- Frame format ----
 #define FRAME_PLAIN_MIN_LEN         2
 #define V2_HEADER_LEN               4     // [Seq(1B), RandomSalt(3B)]
+#define V2_CONN_NONCE_LEN           8     // Session challenge bound to IV[4..11] & HMAC prefix
 #define V2_TAG_LEN                  4     // Truncated HMAC-SHA256 tag
 #define V2_OVERHEAD_LEN             (V2_HEADER_LEN + V2_TAG_LEN)
 #define CMD_DECRYPT_BUF_MAX_LEN     36

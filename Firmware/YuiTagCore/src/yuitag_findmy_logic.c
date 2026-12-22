@@ -33,6 +33,8 @@ static uint8_t  s_counter = 0;
 static uint8_t  s_last_error = 0;
 
 static uint32_t s_period_seconds = FINDMY_DEFAULT_PERIOD_SEC;
+static bool     s_time_persist_pending = false;
+static bool     s_period_persist_pending = false;
 
 static void load_time_state(void)
 {
@@ -116,13 +118,12 @@ bool yuitag_findmy_time_sync(uint32_t unix_time)
     s_time_live_synced = true;
     s_key_valid = false;
 
-    // 仅在首次同步或时间偏差 >= 60s 时立即落盘，避免每次连接校准都擦写 Flash
+    // 仅在首次同步或时间偏差 >= 60s 时标记待落盘，交由事件循环异步写 Flash，避免阻塞 BT_RX 线程
     if (!was_synced || diff >= 60) {
-        s_last_persist_ms = s_base_ms;
-        save_time_state();
+        s_time_persist_pending = true;
     }
 
-    platform_log("[FINDMY] Time synced: unix=%lu period=%lu (persisted=%d)",
+    platform_log("[FINDMY] Time synced: unix=%lu period=%lu (persist_queued=%d)",
                  unix_time, yuitag_findmy_get_current_period(), (!was_synced || diff >= 60) ? 1 : 0);
 
     return true;
@@ -131,12 +132,13 @@ bool yuitag_findmy_time_sync(uint32_t unix_time)
 void yuitag_findmy_persist_time(void)
 {
     if (!s_time_synced) {
+        s_time_persist_pending = false;
         return;
     }
 
     uint64_t now = platform_ticks64();
     uint64_t interval_ms = (uint64_t)FINDMY_TIME_PERSIST_INTERVAL_SEC * 1000ULL;
-    if ((now - s_last_persist_ms) < interval_ms) {
+    if (!s_time_persist_pending && (now - s_last_persist_ms) < interval_ms) {
         return;
     }
 
@@ -145,6 +147,7 @@ void yuitag_findmy_persist_time(void)
         return;
     }
 
+    s_time_persist_pending = false;
     s_base_unix_time = cur;
     s_base_ms = now;
     s_last_persist_ms = now;
@@ -206,6 +209,8 @@ void yuitag_findmy_clear_seed(void)
     s_status_byte = 0;
     s_last_error = 0;
     s_period_seconds = FINDMY_DEFAULT_PERIOD_SEC;
+    s_time_persist_pending = false;
+    s_period_persist_pending = false;
 
     memset(s_seed, 0, sizeof(s_seed));
     memset(s_cached_key, 0, sizeof(s_cached_key));
@@ -271,10 +276,20 @@ void yuitag_findmy_set_period(uint32_t seconds)
     if (seconds == s_period_seconds) return;
 
     s_period_seconds = seconds;
+    s_period_persist_pending = true;
+    s_key_valid = false;
+    platform_log("[FINDMY] Period set to %lu sec (persist queued)", seconds);
+}
+
+void yuitag_findmy_persist_period(void)
+{
+    if (!s_period_persist_pending) {
+        return;
+    }
+    s_period_persist_pending = false;
     platform_storage_save_bytes(NVM3_KEY_FINDMY_PERIOD_SEC,
                                 (uint8_t *)&s_period_seconds, sizeof(s_period_seconds));
-    s_key_valid = false;
-    platform_log("[FINDMY] Period set to %lu sec", seconds);
+    platform_log("[FINDMY] Period persisted: %lu sec", s_period_seconds);
 }
 
 uint32_t yuitag_findmy_get_period(void)

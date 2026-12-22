@@ -11,7 +11,6 @@
       <value length="25" type="utf-8" variable_length="true">YuiTag_0000</value>
       <properties>
         <read authenticated="false" bonded="false" encrypted="false"/>
-        <write authenticated="false" bonded="false" encrypted="false"/>
       </properties>
     </characteristic>
 
@@ -41,7 +40,7 @@
     <!--Model Number String-->
     <characteristic const="false" id="model_number_string" name="Model Number String" sourceId="org.bluetooth.characteristic.model_number_string" uuid="2A24">
       <informativeText>Abstract: The value of this characteristic is a UTF-8 string representing the model number assigned by the device vendor.</informativeText>
-      <value length="32" type="utf-8" variable_length="true">YuiTag Sparks|YLS05N</value>
+      <value length="32" type="utf-8" variable_length="true">YuiTag Starlight|YLS05P</value>
       <properties>
         <read authenticated="false" bonded="false" encrypted="false"/>
       </properties>

@@ -49,24 +49,18 @@ void yuitag_device_init(YuiTagDevice *dev, const uint8_t mac[6])
     }
     dev->findModeInterval = platform_storage_load_u16(NVM3_KEY_FIND_INTERVAL, ADV_INTERVAL_FIND_MS);
 
-    // Self-healing check: 范围异常或寻物残留纠偏
+    // 广播间隔越界纠偏
     if (dev->advInterval < ADV_INTERVAL_MIN_MS || dev->advInterval > ADV_INTERVAL_MAX_MS) {
         platform_log("[INIT] Adv interval (%dms) out of bounds, healing to default", dev->advInterval);
         dev->advInterval = dev->isBound ? ADV_INTERVAL_NORMAL_MS : ADV_INTERVAL_UNBOUND_MS;
         platform_storage_save_u16(NVM3_KEY_ADV_INTERVAL, dev->advInterval);
-    } else if (dev->isBound && dev->advInterval == dev->findModeInterval && dev->advInterval < ADV_INTERVAL_NORMAL_MS) {
-        platform_log("[INIT] Adv interval (%dms) corrupted by find mode, healing to %dms",
-                     dev->advInterval, ADV_INTERVAL_NORMAL_MS);
-        dev->advInterval = ADV_INTERVAL_NORMAL_MS;
-        platform_storage_save_u16(NVM3_KEY_ADV_INTERVAL, dev->advInterval);
     }
-    // Self-healing check: findModeInterval 范围异常纠偏
+    // 寻物广播间隔越界纠偏
     if (dev->findModeInterval < ADV_INTERVAL_MIN_MS || dev->findModeInterval > ADV_INTERVAL_MAX_MS) {
         platform_log("[INIT] Find interval (%dms) out of bounds, healing to default", dev->findModeInterval);
         dev->findModeInterval = ADV_INTERVAL_FIND_MS;
         platform_storage_save_u16(NVM3_KEY_FIND_INTERVAL, dev->findModeInterval);
     }
-    dev->savedAdvInterval = dev->advInterval;
 
     uint16_t rawPower = platform_storage_load_u16(NVM3_KEY_TX_POWER, 0x7FFF);
     if (rawPower == 0x7FFF) {
@@ -106,10 +100,14 @@ void yuitag_device_init(YuiTagDevice *dev, const uint8_t mac[6])
     platform_findmy_adv_set_interval(dev->findmyAdvInterval);
 
 #ifndef IS_SPARKS
-    dev->findmyEnabled = platform_storage_load_bool(NVM3_KEY_FINDMY_ENABLED, true);
+    dev->findmyEnabled = dev->isBound
+        ? platform_storage_load_bool(NVM3_KEY_FINDMY_ENABLED, true)
+        : false;
 #else
     uint16_t savedKeyCount = platform_storage_load_u16(NVM3_KEY_FINDMY_KEY_COUNT, 0);
-    dev->findmyEnabled = platform_storage_load_bool(NVM3_KEY_FINDMY_ENABLED, (savedKeyCount >= FINDMY_MIN_KEYS));
+    dev->findmyEnabled = dev->isBound
+        ? platform_storage_load_bool(NVM3_KEY_FINDMY_ENABLED, (savedKeyCount >= FINDMY_MIN_KEYS))
+        : false;
 #endif
 
     if (dev->isBound) {
@@ -119,8 +117,8 @@ void yuitag_device_init(YuiTagDevice *dev, const uint8_t mac[6])
             yuitag_crypto_set_aes_key(keyBuf);
         } else {
             dev->isBound = false;
+            dev->findmyEnabled = false;
             dev->advInterval = ADV_INTERVAL_UNBOUND_MS;
-            dev->savedAdvInterval = dev->advInterval;
             yuitag_crypto_clear_aes_key();
             platform_storage_save_bool(NVM3_KEY_IS_BOUND, false);
             platform_storage_save_u16(NVM3_KEY_ADV_INTERVAL, dev->advInterval);
@@ -226,10 +224,21 @@ bool yuitag_device_check_heartbeat_timeout(YuiTagDevice *dev)
     return false;
 }
 
+static void reset_conn_nonce_state(YuiTagDevice *dev)
+{
+    if (!dev) {
+        return;
+    }
+    memset(dev->connNonce, 0, sizeof(dev->connNonce));
+    dev->lastRxSeq = 0;
+    dev->nonceReady = false;
+}
+
 void yuitag_device_on_connected(YuiTagDevice *dev)
 {
     dev->connected = true;
     dev->lastHeartbeatMs = platform_millis();
+    reset_conn_nonce_state(dev);
     platform_log("[GATT] Connected");
 
 #ifndef IS_SPARKS
@@ -244,6 +253,7 @@ void yuitag_device_on_connected(YuiTagDevice *dev)
 void yuitag_device_on_disconnected(YuiTagDevice *dev)
 {
     dev->connected = false;
+    reset_conn_nonce_state(dev);
 
     if (dev->ringActive) {
         dev->ringActive = false;
@@ -253,15 +263,7 @@ void yuitag_device_on_disconnected(YuiTagDevice *dev)
 
     if (dev->findModeActive) {
         dev->findModeActive = false;
-        if (dev->savedAdvInterval >= ADV_INTERVAL_MIN_MS &&
-            dev->savedAdvInterval <= ADV_INTERVAL_MAX_MS &&
-            dev->savedAdvInterval != dev->findModeInterval) {
-            dev->advInterval = dev->savedAdvInterval;
-        } else {
-            dev->advInterval = dev->isBound ? ADV_INTERVAL_NORMAL_MS : ADV_INTERVAL_UNBOUND_MS;
-        }
         platform_log("[FIND] Disconnected: restored interval=%dms", dev->advInterval);
-        dev->pendingParamSave = true;
     }
 
 #ifndef IS_SPARKS
@@ -287,15 +289,17 @@ void yuitag_device_on_disconnected(YuiTagDevice *dev)
     platform_log("[GATT] Disconnected");
 }
 
-// V2 帧认证与解密: [Seq(1B), Salt(3B), AES_CTR(IV=[Seq,Salt,0..0], [CmdID, Payload...]), HMAC_Tag(4B)]
-static uint8_t decrypt_frame_v2(const uint8_t *cipherData, size_t len,
+// V2 帧认证与解密: [Seq(1B), Salt(3B), AES_CTR(IV=[Seq,Salt,ConnNonce(8B),0..0(4B)], [CmdID, Payload...]), HMAC_Tag(4B)]
+static uint8_t decrypt_frame_v2(YuiTagDevice *dev,
+                                const uint8_t *cipherData, size_t len,
                                 uint8_t *plainOut, size_t maxPlainLen,
                                 size_t *outPlainLen, uint8_t *outSeq)
 {
+    uint8_t reqSeq = (cipherData && len >= 1) ? cipherData[0] : 0x00;
     if (outPlainLen) *outPlainLen = 0;
-    if (outSeq) *outSeq = (cipherData && len >= 1) ? cipherData[0] : 0x00;
+    if (outSeq) *outSeq = reqSeq;
 
-    if (!cipherData || !plainOut || len < (V2_HEADER_LEN + FRAME_PLAIN_MIN_LEN + V2_TAG_LEN)) {
+    if (!dev || !cipherData || !plainOut || len < (V2_HEADER_LEN + FRAME_PLAIN_MIN_LEN + V2_TAG_LEN)) {
         return STATUS_FAILED;
     }
 
@@ -308,17 +312,30 @@ static uint8_t decrypt_frame_v2(const uint8_t *cipherData, size_t len,
         return STATUS_AES_DECRYPT_ERROR;
     }
 
+    if (!dev->nonceReady) {
+        platform_log("[VALIDATE] Rejected: nonce not ready");
+        return STATUS_AUTH_ERROR;
+    }
+
+    if (reqSeq == 0 || reqSeq <= dev->lastRxSeq) {
+        platform_log("[VALIDATE] Replay/seq rejected: req=%u last=%u", reqSeq, dev->lastRxSeq);
+        return STATUS_AUTH_ERROR;
+    }
+
     size_t authDataLen = V2_HEADER_LEN + plainLen;
-    if (!yuitag_crypto_verify_hmac_tag4(cipherData, authDataLen, cipherData + authDataLen)) {
+    if (!yuitag_crypto_verify_hmac_tag4(dev->connNonce, V2_CONN_NONCE_LEN,
+                                        cipherData, authDataLen, cipherData + authDataLen)) {
         return STATUS_AUTH_ERROR;
     }
 
     uint8_t iv[16] = { 0 };
     memcpy(iv, cipherData, V2_HEADER_LEN);
+    memcpy(iv + V2_HEADER_LEN, dev->connNonce, V2_CONN_NONCE_LEN);
     if (!yuitag_crypto_aes_ctr_iv(iv, cipherData + V2_HEADER_LEN, plainLen, plainOut)) {
         return STATUS_AES_DECRYPT_ERROR;
     }
 
+    dev->lastRxSeq = reqSeq;
     if (outPlainLen) *outPlainLen = plainLen;
     return STATUS_SUCCESS;
 }
@@ -332,7 +349,7 @@ uint8_t yuitag_device_decrypt_validate(YuiTagDevice *dev,
     size_t plainLen = 0;
     uint8_t reqSeq = 0;
 
-    uint8_t status = decrypt_frame_v2(cipherData, len, plain, sizeof(plain), &plainLen, &reqSeq);
+    uint8_t status = decrypt_frame_v2(dev, cipherData, len, plain, sizeof(plain), &plainLen, &reqSeq);
     if (status != STATUS_SUCCESS) {
         memset(plain, 0, sizeof(plain));
         return status;
@@ -420,25 +437,16 @@ uint8_t yuitag_device_dispatch_cmd(YuiTagDevice *dev, uint8_t cmdId, uint8_t act
     case CMD_FIND_MODE:
         if (action == ACTION_ON) {
             if (!dev->findModeActive) {
-                dev->savedAdvInterval = dev->advInterval;
                 dev->findModeActive = true;
+                dev->pendingAdvRefresh = true;
             }
-            dev->advInterval = dev->findModeInterval;
-            platform_log("[FIND] ON: interval=%dms (saved=%dms)", dev->advInterval, dev->savedAdvInterval);
-            dev->pendingAdvRefresh = true;
+            platform_log("[FIND] ON: interval=%dms (normal=%dms)", dev->findModeInterval, dev->advInterval);
             return STATUS_SUCCESS;
         } else if (action == ACTION_OFF) {
             if (dev->findModeActive) {
                 dev->findModeActive = false;
-                if (dev->savedAdvInterval >= ADV_INTERVAL_MIN_MS &&
-                    dev->savedAdvInterval <= ADV_INTERVAL_MAX_MS &&
-                    dev->savedAdvInterval != dev->findModeInterval) {
-                    dev->advInterval = dev->savedAdvInterval;
-                } else {
-                    dev->advInterval = dev->isBound ? ADV_INTERVAL_NORMAL_MS : ADV_INTERVAL_UNBOUND_MS;
-                }
-                platform_log("[FIND] OFF: restored interval=%dms", dev->advInterval);
                 dev->pendingAdvRefresh = true;
+                platform_log("[FIND] OFF: restored interval=%dms", dev->advInterval);
             }
             return STATUS_SUCCESS;
         }
@@ -526,6 +534,7 @@ bool yuitag_device_bind_verify(YuiTagDevice *dev, const uint8_t *cipherData, siz
     if (!cipherData || len != (V2_HEADER_LEN + 2 + V2_TAG_LEN)) {
         platform_log("[VERIFY] Invalid length: %d", len);
         dev->waitingVerify = false;
+        reset_conn_nonce_state(dev);
 #ifndef IS_SPARKS
         yuitag_crypto_ecdh_cleanup();
 #endif
@@ -536,7 +545,7 @@ bool yuitag_device_bind_verify(YuiTagDevice *dev, const uint8_t *cipherData, siz
     uint8_t plain[4];
     size_t plainLen = 0;
     uint8_t reqSeq = 0;
-    uint8_t status = decrypt_frame_v2(cipherData, len, plain, sizeof(plain), &plainLen, &reqSeq);
+    uint8_t status = decrypt_frame_v2(dev, cipherData, len, plain, sizeof(plain), &plainLen, &reqSeq);
 
     if (status == STATUS_SUCCESS && plainLen == 2 && plain[0] == CMD_BIND_VERIFY && plain[1] == ACTION_CONFIRM) {
         dev->isBound = true;
@@ -544,7 +553,6 @@ bool yuitag_device_bind_verify(YuiTagDevice *dev, const uint8_t *cipherData, siz
         dev->lastHeartbeatMs = platform_millis();
 
         dev->advInterval = ADV_INTERVAL_NORMAL_MS;
-        dev->savedAdvInterval = dev->advInterval;
         dev->pendingBindSave = true;
 
 #ifndef IS_SPARKS
@@ -561,6 +569,7 @@ bool yuitag_device_bind_verify(YuiTagDevice *dev, const uint8_t *cipherData, siz
     if (outStatus) *outStatus = (status != STATUS_SUCCESS) ? status : STATUS_FAILED;
     memset(plain, 0, sizeof(plain));
     dev->waitingVerify = false;
+    reset_conn_nonce_state(dev);
 #ifndef IS_SPARKS
     yuitag_crypto_ecdh_cleanup();
 #endif
@@ -572,6 +581,7 @@ void yuitag_device_clear_binding(YuiTagDevice *dev)
 {
     dev->isBound = false;
     dev->waitingVerify = false;
+    reset_conn_nonce_state(dev);
 
     yuitag_crypto_clear_aes_key();
 #ifndef IS_SPARKS
@@ -591,9 +601,10 @@ void yuitag_device_clear_binding(YuiTagDevice *dev)
     yuitag_crypto_make_device_name(dev->shortUid, dev->deviceName, sizeof(dev->deviceName));
     dev->advInterval = ADV_INTERVAL_UNBOUND_MS;
     dev->findModeInterval = ADV_INTERVAL_FIND_MS;
-    dev->savedAdvInterval = dev->advInterval;
     dev->findmyEnabled = false;
     dev->pendingFindmyChange = true;
+    dev->pendingFindmyTxPower = false;
+    dev->pendingFindmyInterval = false;
 
     platform_storage_save_string(NVM3_KEY_DEV_NAME, dev->deviceName);
     platform_storage_save_u16(NVM3_KEY_ADV_INTERVAL, dev->advInterval);
@@ -621,6 +632,7 @@ void yuitag_device_abort_bind(YuiTagDevice *dev)
 {
     dev->isBound = false;
     dev->waitingVerify = false;
+    reset_conn_nonce_state(dev);
 
     yuitag_crypto_clear_aes_key();
 #ifndef IS_SPARKS
@@ -647,9 +659,8 @@ void yuitag_device_persist_bind(YuiTagDevice *dev)
 void yuitag_device_persist_params(YuiTagDevice *dev)
 {
     platform_storage_save_string(NVM3_KEY_DEV_NAME, dev->deviceName);
-    uint16_t normalInterval = dev->findModeActive ? dev->savedAdvInterval : dev->advInterval;
-    if (normalInterval < ADV_INTERVAL_MIN_MS || normalInterval > ADV_INTERVAL_MAX_MS ||
-        (dev->findModeActive && normalInterval == dev->findModeInterval)) {
+    uint16_t normalInterval = dev->advInterval;
+    if (normalInterval < ADV_INTERVAL_MIN_MS || normalInterval > ADV_INTERVAL_MAX_MS) {
         normalInterval = dev->isBound ? ADV_INTERVAL_NORMAL_MS : ADV_INTERVAL_UNBOUND_MS;
     }
     platform_storage_save_u16(NVM3_KEY_ADV_INTERVAL, normalInterval);
@@ -658,6 +669,7 @@ void yuitag_device_persist_params(YuiTagDevice *dev)
     platform_storage_save_u16(NVM3_KEY_FINDMY_TX_POWER, (uint16_t)(uint8_t)dev->findmyTxPower);
     platform_storage_save_u16(NVM3_KEY_FINDMY_ADV_INTERVAL, dev->findmyAdvInterval);
     platform_storage_save_bool(NVM3_KEY_FINDMY_ENABLED, dev->findmyEnabled);
+    yuitag_findmy_persist_period();
     platform_log("[PERSIST] Device params saved to storage (normalAdv=%dms txPower=%d)", normalInterval, dev->txPower);
 }
 
@@ -705,7 +717,10 @@ static uint8_t validate_single_param(const YuiTagDevice *dev, uint8_t cmdId, con
 
     switch (cmdId) {
     case CMD_NAME_WRITE:
-        return (valLen > 0 && valLen <= DEVICE_NAME_MAX_LEN) ? STATUS_SUCCESS : STATUS_FAILED;
+        if (valLen == 0 || valLen > DEVICE_NAME_MAX_LEN || memchr(val, '\0', valLen) != NULL) {
+            return STATUS_FAILED;
+        }
+        return STATUS_SUCCESS;
 
     case CMD_INTERVAL_CONFIG:
     case CMD_FIND_INTERVAL_CONFIG: {
@@ -807,9 +822,10 @@ static uint8_t apply_single_param(YuiTagDevice *dev, uint8_t cmdId, const uint8_
     case CMD_INTERVAL_CONFIG: {
         uint16_t newInterval = (uint16_t)val[0] | ((uint16_t)val[1] << 8);
         dev->advInterval = newInterval;
-        dev->savedAdvInterval = newInterval;
         dev->pendingParamSave = true;
-        dev->pendingAdvRefresh = true;
+        if (!dev->findModeActive) {
+            dev->pendingAdvRefresh = true;
+        }
         platform_log("[PARAM] Adv interval: %dms", dev->advInterval);
         return STATUS_SUCCESS;
     }
@@ -818,7 +834,6 @@ static uint8_t apply_single_param(YuiTagDevice *dev, uint8_t cmdId, const uint8_
         dev->findModeInterval = newInterval;
         dev->pendingParamSave = true;
         if (dev->findModeActive) {
-            dev->advInterval = dev->findModeInterval;
             dev->pendingAdvRefresh = true;
         }
         platform_log("[PARAM] Find interval: %dms", dev->findModeInterval);
@@ -851,14 +866,14 @@ static uint8_t apply_single_param(YuiTagDevice *dev, uint8_t cmdId, const uint8_
     case CMD_FINDMY_TX_POWER_CONFIG: {
         dev->findmyTxPower = (int8_t)val[0];
         dev->pendingParamSave = true;
-        platform_findmy_adv_set_tx_power(dev->findmyTxPower);
+        dev->pendingFindmyTxPower = true;
         platform_log("[PARAM] FindMy TX power: %d dBm", dev->findmyTxPower);
         return STATUS_SUCCESS;
     }
     case CMD_FINDMY_INTERVAL_CONFIG: {
         dev->findmyAdvInterval = (uint16_t)val[0] | ((uint16_t)val[1] << 8);
         dev->pendingParamSave = true;
-        platform_findmy_adv_set_interval(dev->findmyAdvInterval);
+        dev->pendingFindmyInterval = true;
         platform_log("[PARAM] FindMy adv interval: %dms", dev->findmyAdvInterval);
         return STATUS_SUCCESS;
     }
@@ -880,7 +895,7 @@ static uint8_t param_write_internal(YuiTagDevice *dev, const uint8_t *cipherData
     static uint8_t decBuf[PARAM_DECRYPT_BUF_MAX_LEN];
     size_t plainLen = 0;
     uint8_t reqSeq = 0;
-    uint8_t decStatus = decrypt_frame_v2(cipherData, len, decBuf, sizeof(decBuf), &plainLen, &reqSeq);
+    uint8_t decStatus = decrypt_frame_v2(dev, cipherData, len, decBuf, sizeof(decBuf), &plainLen, &reqSeq);
     if (outSeq) *outSeq = reqSeq;
 
     uint8_t status = STATUS_FAILED;
@@ -892,7 +907,6 @@ static uint8_t param_write_internal(YuiTagDevice *dev, const uint8_t *cipherData
         goto cleanup;
     }
 
-    // 刷新心跳活跃时间
     dev->lastHeartbeatMs = platform_millis();
 
     uint8_t cmdId = decBuf[0];
@@ -1131,21 +1145,27 @@ void yuitag_device_process_events(YuiTagDevice *dev)
         return;
     }
 
-    // 1. heartbeat timeout -> disconnect
     if (yuitag_device_check_heartbeat_timeout(dev)) {
         platform_ble_disconnect();
     }
 
-    // 2. try conn param update
     platform_ble_try_conn_param_update(dev);
 
-    // 3. device tick -> update adv if needed
     if (yuitag_device_tick(dev)) {
         platform_ble_update_advertising(dev, true);
         if (dev->findmyEnabled) {
             yuitag_findmy_update_battery(dev->batteryLevel);
         }
     }
+
+#ifndef IS_SPARKS
+    if (dev->isBound && dev->findmyEnabled && !yuitag_findmy_is_enabled() && yuitag_findmy_is_time_synced()) {
+        if (yuitag_findmy_enable()) {
+            yuitag_findmy_update_battery(dev->batteryLevel);
+            platform_log("[FINDMY] Auto-started after time sync");
+        }
+    }
+#endif
 
     if (dev->findmyEnabled) {
         yuitag_findmy_tick();
@@ -1155,19 +1175,17 @@ void yuitag_device_process_events(YuiTagDevice *dev)
         yuitag_findmy_persist_time();
     }
 #endif
+    yuitag_findmy_persist_period();
 
-    // 4. pending adv refresh
     if (dev->pendingAdvRefresh) {
         dev->pendingAdvRefresh = false;
         platform_ble_update_advertising(dev, true);
     }
 
-    // 5. adv failed retry
     if (platform_ble_adv_failed()) {
         platform_ble_update_advertising(dev, true);
     }
 
-    // 6. unbind clear
     if (dev->pendingUnbindClear) {
         dev->pendingUnbindClear = false;
         platform_log("[UNBIND] Async clear binding");
@@ -1177,35 +1195,43 @@ void yuitag_device_process_events(YuiTagDevice *dev)
         platform_ble_update_param_value(dev);
     }
 
-    // 7. bind save
     if (dev->pendingBindSave) {
         dev->pendingBindSave = false;
         yuitag_device_persist_bind(dev);
     }
 
-    // 8. bind abort
     if (dev->pendingBindAbort) {
         dev->pendingBindAbort = false;
         yuitag_device_abort_bind(dev);
     }
 
+    if (dev->pendingFindmyChange && !dev->findmyEnabled) {
+        dev->pendingFindmyChange = false;
+        dev->pendingParamSave = true;
+        yuitag_findmy_disable();
+        platform_ble_update_advertising(dev, true);
+        platform_ble_update_param_value(dev);
+    }
+    if (dev->pendingFindmyTxPower) {
+        dev->pendingFindmyTxPower = false;
+        platform_findmy_adv_set_tx_power(dev->findmyTxPower);
+    }
+    if (dev->pendingFindmyInterval) {
+        dev->pendingFindmyInterval = false;
+        platform_findmy_adv_set_interval(dev->findmyAdvInterval);
+    }
     if (dev->pendingFindmyChange) {
         dev->pendingFindmyChange = false;
         dev->pendingParamSave = true;
-        if (dev->findmyEnabled) {
-            if (!yuitag_findmy_enable()) {
-                dev->findmyEnabled = false;
-                platform_log("[FINDMY] Enable failed, reverting flag");
-            }
-            yuitag_findmy_update_battery(dev->batteryLevel);
-        } else {
-            yuitag_findmy_disable();
+        if (!yuitag_findmy_enable()) {
+            dev->findmyEnabled = false;
+            platform_log("[FINDMY] Enable failed, reverting flag");
         }
+        yuitag_findmy_update_battery(dev->batteryLevel);
         platform_ble_update_advertising(dev, true);
         platform_ble_update_param_value(dev);
     }
 
-    // 9. param save
     if (dev->pendingParamSave) {
         dev->pendingParamSave = false;
         yuitag_device_persist_params(dev);
@@ -1219,6 +1245,30 @@ void yuitag_device_handle_cmd_write(YuiTagDevice *dev, const uint8_t *inData, si
         memset(resp, 0, sizeof(yuitag_response_t));
     }
     if (!dev || !inData || inLen == 0 || !resp) {
+        return;
+    }
+
+    // 阶段 0: 连接级挑战字握手 (2B 明文 [0x00, CMD_GET_NONCE])
+    if (inLen == 2 && inData[0] == 0x00 && inData[1] == CMD_GET_NONCE) {
+        if (!dev->isBound && !(dev->waitingVerify && yuitag_crypto_has_aes_key())) {
+            platform_log("[NONCE] Rejected: not bound or waiting verify");
+            resp->channel = YUITAG_NOTIFY_CMD;
+            resp->data[0] = 0x00;
+            resp->data[1] = STATUS_FAILED;
+            resp->len = 2;
+            return;
+        }
+        platform_crypto_random(dev->connNonce, V2_CONN_NONCE_LEN);
+        dev->lastRxSeq = 0;
+        dev->nonceReady = true;
+        dev->lastHeartbeatMs = platform_millis();
+
+        resp->channel = YUITAG_NOTIFY_CMD;
+        resp->data[0] = 0x00;
+        resp->data[1] = STATUS_SUCCESS;
+        memcpy(&resp->data[2], dev->connNonce, V2_CONN_NONCE_LEN);
+        resp->len = (uint8_t)(2 + V2_CONN_NONCE_LEN);
+        platform_log("[NONCE] Issued connection nonce");
         return;
     }
 
@@ -1244,7 +1294,6 @@ void yuitag_device_handle_cmd_write(YuiTagDevice *dev, const uint8_t *inData, si
         return;
     }
 
-    // 未绑定状态拒绝常规控制指令
     if (!dev->isBound) {
         platform_log("[CMD] Rejected: unbound");
         resp->channel = YUITAG_NOTIFY_CMD;
@@ -1260,7 +1309,7 @@ void yuitag_device_handle_cmd_write(YuiTagDevice *dev, const uint8_t *inData, si
     uint8_t reqSeq = 0;
     uint8_t cmdId = 0;
     uint8_t action = 0;
-    uint8_t status = decrypt_frame_v2(inData, inLen, plain, sizeof(plain), &plainLen, &reqSeq);
+    uint8_t status = decrypt_frame_v2(dev, inData, inLen, plain, sizeof(plain), &plainLen, &reqSeq);
     if (status != STATUS_SUCCESS || plainLen < FRAME_PLAIN_MIN_LEN) {
         resp->channel = YUITAG_NOTIFY_CMD;
         resp->data[0] = reqSeq;
@@ -1269,7 +1318,6 @@ void yuitag_device_handle_cmd_write(YuiTagDevice *dev, const uint8_t *inData, si
         goto cleanup;
     }
 
-    // 刷新心跳活跃时间
     dev->lastHeartbeatMs = platform_millis();
 
     cmdId  = plain[0];
@@ -1323,7 +1371,6 @@ void yuitag_device_handle_cmd_write(YuiTagDevice *dev, const uint8_t *inData, si
     }
 #endif
 
-    // 心跳指令无需回包
     if (cmdId == CMD_HEARTBEAT && status == STATUS_NO_REPLY) {
         resp->channel = YUITAG_NOTIFY_NONE;
         resp->len = 0;

@@ -333,9 +333,11 @@ bool platform_crypto_sha256(const uint8_t *in, size_t len, uint8_t out[32])
     return true;
 }
 
-bool platform_crypto_hmac_sha256(const uint8_t key[16], const uint8_t *in, size_t len, uint8_t out[32])
+bool platform_crypto_hmac_sha256(const uint8_t key[16],
+                                 const uint8_t *prefix, size_t prefixLen,
+                                 const uint8_t *in, size_t len, uint8_t out[32])
 {
-    hmac_sha256_key16(key, in, len, out);
+    hmac_sha256_key16_prefix(key, prefix, prefixLen, in, len, out);
     return true;
 }
 

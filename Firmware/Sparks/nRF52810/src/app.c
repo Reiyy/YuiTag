@@ -18,7 +18,6 @@ static struct k_timer s_periodic_timer;
 
 static void process_action_handler(struct k_work *work);
 
-// 核心业务异步消费处理函数 (调用 YuiTagCore 统一事件处理中枢)
 static void process_action_handler(struct k_work *work)
 {
     (void)work;
@@ -29,7 +28,6 @@ static void process_action_handler(struct k_work *work)
     yuitag_device_process_events(g_dev);
 }
 
-// 系统周期定时器中断回调 (定期向工作队列提交消费任务)
 static void periodic_timer_handler(struct k_timer *timer)
 {
     (void)timer;

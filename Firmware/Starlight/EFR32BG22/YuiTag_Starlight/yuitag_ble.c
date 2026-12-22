@@ -17,12 +17,12 @@
 #include <string.h>
 
 /* --- 模块私有状态 --- */
-static uint8_t  s_adv_handle = 0xFF;       // 广播集句柄
-static uint8_t  s_connection = 0xFF;       // 当前连接句柄 (0xFF 表示未连接)
-static bool     s_adv_started = false;     // 广播是否已启动
-static bool     s_adv_connectable = false; // 当前广播可连接标志
-static bool     s_adv_data_set = false;    // 广播数据是否已配置
-static bool     s_adv_failed = false;      // 广播启动失败标志 (供主循环重试)
+static uint8_t  s_adv_handle = 0xFF;
+static uint8_t  s_connection = 0xFF;       // 0xFF 表示未连接
+static bool     s_adv_started = false;
+static bool     s_adv_connectable = false;
+static bool     s_adv_data_set = false;
+static bool     s_adv_failed = false;      // 供主循环重试
 
 // 连接参数延迟优化控制 (避免干扰连接初期的 GATT 发现)
 static uint32_t s_conn_start_ms = 0;
@@ -67,13 +67,14 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
 
     s_adv_failed = true;
 
-    if (s_adv_started) {
-        sl_bt_advertiser_stop(s_adv_handle);
+    if (s_adv_handle != 0xFF) {
+        (void)sl_bt_advertiser_stop(s_adv_handle);
         s_adv_started = false;
     }
 
     // 设置广播间隔 (单位: 0.625ms)
-    uint32_t interval_units = ((uint32_t)dev->advInterval * 8U) / 5U;
+    uint16_t effInterval = yuitag_device_effective_adv_interval(dev);
+    uint32_t interval_units = ((uint32_t)effInterval * 8U) / 5U;
     sc = sl_bt_advertiser_set_timing(s_adv_handle,
                                      interval_units, interval_units,
                                      0, 0);
@@ -146,7 +147,7 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
     s_adv_failed = false;
     platform_log("[ADV] Mode=%s interval=%dms connectable=%d",
                  dev->isBound ? "Normal" : "Initial",
-                 dev->advInterval, connectable);
+                 effInterval, connectable);
 }
 
 void yuitag_ble_update_advertising(YuiTagDevice *dev, bool rebuild_data)
@@ -196,7 +197,7 @@ static void send_notify(uint16_t characteristic, const uint8_t *data, size_t len
     if (characteristic == gattdb_bind_channel && !s_cccd_bind_enabled) return;
     if (characteristic == gattdb_cmd_channel  && !s_cccd_cmd_enabled)   return;
     if (characteristic == gattdb_param_channel && !s_cccd_param_enabled) return;
-    if (len > (size_t)(s_mtu - 3)) {
+    if ((size_t)s_mtu < 3U + len) {
         platform_log("[GATT] Notify len=%d exceeds MTU-%d, dropped", len, s_mtu);
         return;
     }
@@ -248,7 +249,7 @@ static void handle_bind_channel_write(YuiTagDevice *dev,
     }
 
     // 通过通知向 App 发送 Tag 公钥 (需 ATT MTU >= 68)
-    if (pubKeyLen > (size_t)(s_mtu - 3)) {
+    if ((size_t)s_mtu < 3U + pubKeyLen) {
         platform_log("[BIND] MTU too small for pubkey (%d bytes, MTU=%u)",
                      pubKeyLen, s_mtu);
         uint8_t fail = STATUS_FAILED;
@@ -294,7 +295,8 @@ static void handle_param_channel_write(YuiTagDevice *dev,
         send_notify_by_ch(resp.channel, resp.data, resp.len);
     }
 
-    if (dev->pendingParamSave || dev->pendingAdvRefresh || dev->pendingFindmyChange) {
+    if (dev->pendingParamSave || dev->pendingAdvRefresh || dev->pendingFindmyChange ||
+        dev->pendingFindmyTxPower || dev->pendingFindmyInterval) {
         app_proceed();
     }
     yuitag_ble_update_param_value(dev);
@@ -341,7 +343,6 @@ void yuitag_ble_on_event(sl_bt_msg_t *evt, YuiTagDevice *dev)
 {
     switch (SL_BT_MSG_ID(evt->header)) {
 
-    // 系统开机启动事件
     case sl_bt_evt_system_boot_id: {
         platform_log("[BOOT] YuiTag starting...");
 
@@ -374,7 +375,6 @@ void yuitag_ble_on_event(sl_bt_msg_t *evt, YuiTagDevice *dev)
         break;
     }
 
-    // 连接建立事件
     case sl_bt_evt_connection_opened_id: {
         s_connection = evt->data.evt_connection_opened.connection;
         s_conn_start_ms = platform_millis();
@@ -393,30 +393,26 @@ void yuitag_ble_on_event(sl_bt_msg_t *evt, YuiTagDevice *dev)
         break;
     }
 
-    // 连接断开事件
     case sl_bt_evt_connection_closed_id: {
         s_connection = 0xFF;
-        s_adv_started = false;
         s_cccd_bind_enabled = false;
         s_cccd_cmd_enabled  = false;
         s_cccd_param_enabled = false;
         s_mtu = 23;
         yuitag_device_on_disconnected(dev);
 
-        // 断开后重启常规可连接广播
+        // 断开后重启常规可连接广播 (start_advertising 内部幂等停止连接期的可扫描广播)
         yuitag_ble_update_advertising(dev, false);
         app_proceed();
         break;
     }
 
-    // MTU 协商完成
     case sl_bt_evt_gatt_mtu_exchanged_id: {
         s_mtu = evt->data.evt_gatt_mtu_exchanged.mtu;
         platform_log("[GATT] MTU exchanged: %u", s_mtu);
         break;
     }
 
-    // GATT 特征值写入
     case sl_bt_evt_gatt_server_attribute_value_id: {
         uint16_t attr = evt->data.evt_gatt_server_attribute_value.attribute;
         size_t valLen = evt->data.evt_gatt_server_attribute_value.value.len;
@@ -432,7 +428,6 @@ void yuitag_ble_on_event(sl_bt_msg_t *evt, YuiTagDevice *dev)
         break;
     }
 
-    // CCCD 客户端配置状态变化
     case sl_bt_evt_gatt_server_characteristic_status_id: {
         sl_bt_evt_gatt_server_characteristic_status_t *s = &evt->data.evt_gatt_server_characteristic_status;
         if (s->status_flags & sl_bt_gatt_server_client_config) {

@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-// ---- 版本标识: Sparks (低配版，无 FindMy / 无 ECDH / 无 OTA) ----
+// 版本标识: Sparks (固定密钥 FindMy，无 ECDH / 无 OTA)
 #ifndef IS_SPARKS
 #define IS_SPARKS
 #endif

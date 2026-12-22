@@ -69,7 +69,6 @@ static void ccc_param_changed(const struct bt_gatt_attr *attr, uint16_t value)
     platform_log("[GATT] CCC param notif=%d", g_cccd_param);
 }
 
-// 根据特征 UUID 向客户端发送 GATT Notify 通知
 static void notify_by_uuid(const struct bt_uuid *uuid,
                            const uint8_t *data, size_t len)
 {
@@ -93,7 +92,7 @@ static void notify_by_uuid(const struct bt_uuid *uuid,
     }
 
     uint16_t mtu = bt_gatt_get_mtu(g_conn);
-    if (len > (size_t)(mtu - 3)) {
+    if ((size_t)mtu < 3U + len) {
         return;
     }
 
@@ -108,7 +107,6 @@ static void notify_by_uuid(const struct bt_uuid *uuid,
     bt_gatt_notify_cb(g_conn, &params);
 }
 
-// 根据通道向客户端发送 GATT Notify 通知
 static void send_notify_by_ch(yuitag_notify_ch_t ch, const uint8_t *data, size_t len)
 {
     switch (ch) {
@@ -126,7 +124,6 @@ static void send_notify_by_ch(yuitag_notify_ch_t ch, const uint8_t *data, size_t
     }
 }
 
-// 设备信息服务 (DIS) 静态字符串读取
 static ssize_t read_dis_string(struct bt_conn *conn,
                                const struct bt_gatt_attr *attr,
                                void *buf, uint16_t len, uint16_t offset)
@@ -135,7 +132,6 @@ static ssize_t read_dis_string(struct bt_conn *conn,
     return bt_gatt_attr_read(conn, attr, buf, len, offset, str, strlen(str));
 }
 
-// 参数通道读取回调 (读取当前名称、广播间隔与状态)
 static ssize_t read_param(struct bt_conn *conn,
                           const struct bt_gatt_attr *attr,
                           void *buf, uint16_t len, uint16_t offset)
@@ -179,7 +175,6 @@ static ssize_t write_bind(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     return len;
 }
 
-// 指令通道写入回调 (处理绑定验证包及各类加密业务指令)
 static ssize_t write_cmd(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                          const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
 {
@@ -207,7 +202,6 @@ static ssize_t write_cmd(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     return len;
 }
 
-// 参数通道写入回调 (处理加密的设备名称与广播间隔修改)
 static ssize_t write_param(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                            const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
 {
@@ -220,7 +214,8 @@ static ssize_t write_param(struct bt_conn *conn, const struct bt_gatt_attr *attr
         send_notify_by_ch(resp.channel, resp.data, resp.len);
     }
 
-    if (g_dev->pendingParamSave || g_dev->pendingAdvRefresh || g_dev->pendingFindmyChange) {
+    if (g_dev->pendingParamSave || g_dev->pendingAdvRefresh || g_dev->pendingFindmyChange ||
+        g_dev->pendingFindmyTxPower || g_dev->pendingFindmyInterval) {
         app_proceed();
     }
     yuitag_ble_update_param_value(g_dev);
@@ -282,7 +277,6 @@ BT_GATT_SERVICE_DEFINE(yuitag_core_svc,
     BT_GATT_CCC(ccc_param_changed, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
 );
 
-// 读取序列号特征
 static ssize_t read_serial(struct bt_conn *conn,
                            const struct bt_gatt_attr *attr,
                            void *buf, uint16_t len, uint16_t offset)
@@ -294,7 +288,6 @@ static ssize_t read_serial(struct bt_conn *conn,
                              g_dev->serial, strlen(g_dev->serial));
 }
 
-// 读取系统 ID 特征 (由 MAC 转换为 EUI-64 格式, 构造逻辑在 YuiTagCore)
 static ssize_t read_system_id(struct bt_conn *conn,
                               const struct bt_gatt_attr *attr,
                               void *buf, uint16_t len, uint16_t offset)
@@ -355,10 +348,9 @@ static void set_adv_tx_power(int8_t power_dbm)
 #endif
 }
 
-// 组装广播包与扫描响应包并启动广播 (字段布局由 YuiTagCore yuitag_adv 统一构造)
+// 字段布局由 yuitag_adv 统一构造，此处映射至 Zephyr bt_data
 static void start_advertising(YuiTagDevice *dev, bool connectable)
 {
-    // 主广播包字段段 (flags + 厂商数据 + [debug]诊断)
     uint8_t adStorage[32];
     yuitag_adv_seg_t adSegs[4];
     size_t adSegCount = yuitag_adv_build(dev, adSegs, ARRAY_SIZE(adSegs),
@@ -378,7 +370,6 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
         adLen++;
     }
 
-    // 扫描响应包中包含完整设备名称
     uint8_t sdStorage[DEVICE_NAME_MAX_LEN + 1];
     yuitag_adv_seg_t sdSegs[1];
     size_t sdSegCount = yuitag_adv_build_scan_rsp(dev, sdSegs, ARRAY_SIZE(sdSegs),
@@ -394,7 +385,8 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
     }
 
     // 毫秒折算为 0.625ms 广播单位
-    uint32_t units = ((uint32_t)dev->advInterval * 8U) / 5U;
+    uint16_t effInterval = yuitag_device_effective_adv_interval(dev);
+    uint32_t units = ((uint32_t)effInterval * 8U) / 5U;
     uint32_t opt = BT_LE_ADV_OPT_USE_IDENTITY;
     opt |= connectable ? BT_LE_ADV_OPT_CONN : BT_LE_ADV_OPT_SCANNABLE;
     struct bt_le_adv_param param = BT_LE_ADV_PARAM_INIT(opt, units, units, NULL);
@@ -410,7 +402,7 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
 
     g_adv_failed = false;
     platform_log("[ADV] Mode=%s connectable=%d interval=%dms txPower=%d",
-                 dev->isBound ? "Normal" : "Initial", connectable, dev->advInterval, dev->txPower);
+                 dev->isBound ? "Normal" : "Initial", connectable, effInterval, dev->txPower);
 }
 
 void yuitag_ble_update_advertising(YuiTagDevice *dev, bool rebuild_data)
@@ -452,7 +444,6 @@ void yuitag_ble_set_device_name(const char *name)
     bt_set_name(name);
 }
 
-// 蓝牙连接建立回调
 static void connected(struct bt_conn *conn, uint8_t err)
 {
     if (err) {
@@ -473,13 +464,12 @@ static void connected(struct bt_conn *conn, uint8_t err)
         k_work_reschedule(&s_conn_param_work, K_MSEC(CONN_PARAM_DELAY_MS));
     }
 
-    // 连接建立后延迟 30ms 重新配置不可连接广播，避开 BT_RX 协议栈清理竞态
+    // 连接建立后延迟 30ms 重配为仅可扫描广播，避开 BT_RX 清理竞态
     k_work_reschedule(&s_adv_refresh_work, K_MSEC(30));
 
     platform_log("[CONN] Connected");
 }
 
-// 蓝牙连接断开回调
 static void disconnected(struct bt_conn *conn, uint8_t reason)
 {
     (void)reason;
@@ -495,7 +485,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
     yuitag_device_on_disconnected(g_dev);
     app_proceed();
 
-    // 连接断开后延迟 30ms 恢复常态可连接广播，避开 BT_RX 协议栈清理竞态
+    // 连接断开后延迟 30ms 恢复常态可连接广播，避开 BT_RX 清理竞态
     k_work_reschedule(&s_adv_refresh_work, K_MSEC(30));
     platform_log("[CONN] Disconnected (reason 0x%02x)", reason);
 }
