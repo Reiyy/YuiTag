@@ -86,7 +86,7 @@ import kotlinx.coroutines.launch
 
 /**
  * [临时迁移工具 - 后续版本可整体移除]
- * 旧版固件（V1 / 初版 V2）独立兼容 OTA 升级页面：
+ * 旧版固件（V1 / 初版 V2 / 无 ConnNonce 的 V2 正式版）独立兼容 OTA 升级页面：
  * 支持手动选择目标 Tag 与认证协议，并支持蓝牙扫描自动识别当前固件协议版本。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -101,7 +101,7 @@ fun LegacyOtaScreen(
     val boundDevices by repository.boundDevicesFlow.collectAsState(initial = emptyList())
 
     var selectedUid by remember { mutableStateOf<String?>(null) }
-    var selectedProtocol by remember { mutableStateOf(LegacyOtaProtocol.V2_INITIAL) }
+    var selectedProtocol by remember { mutableStateOf(LegacyOtaProtocol.V2_HMAC) }
     var userManuallyPickedProtocol by remember { mutableStateOf(false) }
     var manualPlatform by remember { mutableStateOf(YuiTagProtocol.OtaPlatform.SSV5) }
 
@@ -139,7 +139,8 @@ fun LegacyOtaScreen(
         selectedProtocol = when (detectedByUid[entity.uid]) {
             DetectedAdvProtocol.V1 -> LegacyOtaProtocol.V1
             DetectedAdvProtocol.V2_INITIAL -> LegacyOtaProtocol.V2_INITIAL
-            else -> if (entity.protocolVersion == 1) LegacyOtaProtocol.V1 else LegacyOtaProtocol.V2_INITIAL
+            DetectedAdvProtocol.V2_LATEST -> LegacyOtaProtocol.V2_HMAC
+            else -> if (entity.protocolVersion == 1) LegacyOtaProtocol.V1 else LegacyOtaProtocol.V2_HMAC
         }
     }
 
@@ -208,6 +209,7 @@ fun LegacyOtaScreen(
                                 when (hit.detection.protocol) {
                                     DetectedAdvProtocol.V1 -> selectedProtocol = LegacyOtaProtocol.V1
                                     DetectedAdvProtocol.V2_INITIAL -> selectedProtocol = LegacyOtaProtocol.V2_INITIAL
+                                    DetectedAdvProtocol.V2_LATEST -> selectedProtocol = LegacyOtaProtocol.V2_HMAC
                                     else -> {}
                                 }
                             }
@@ -321,7 +323,7 @@ fun LegacyOtaScreen(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "本工具用于将运行 V1 或初版 V2 固件的 Starlight 设备直接升级到最新 V2 固件，保留原有绑定关系与密钥。支持扫描自动识别协议版本，也可在下方手动指定设备与协议。",
+                        text = "本工具用于将运行 V1、初版 V2 或未加入连接防重放的 V2 正式版固件的 Starlight 设备直接升级到最新固件，保留原有绑定关系与密钥。支持扫描自动识别协议版本，也可在下方手动指定设备与协议。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -507,7 +509,7 @@ fun LegacyOtaScreen(
 
                     if (selectedDetectedProto == DetectedAdvProtocol.V2_LATEST) {
                         Text(
-                            text = "提示：扫描检测到该设备已在广播最新 V2 协议，正常更新请前往设备详情页；若确认实际仍为旧固件可手动选择对应协议继续。",
+                            text = "提示：V2 正式版与最新固件的广播格式相同，无法通过扫描区分，已默认选择「V2 正式版协议」。若设备已是最新固件（授权会报认证失败），请前往设备详情页正常更新。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(bottom = 6.dp)

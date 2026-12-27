@@ -34,15 +34,17 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resume
 
 /**
  * [临时迁移工具 - 后续版本可整体移除]
- * 旧版固件（V1 与初版 V2）兼容 OTA 引擎：
+ * 旧版固件（V1 / 初版 V2 / 无 ConnNonce 的 V2 正式版）兼容 OTA 引擎：
  * - 不改动主扫描器/连接器，独立提供无版本过滤的广播识别扫描；
- * - 支持 V1（固定全零 IV + CRC-8）与初版 V2（随机盐 + CRC-8）两种 OTA 授权协议；
+ * - 支持 V1（固定全零 IV + CRC-8）、初版 V2（随机盐 + CRC-8）与
+ *   V2 正式版（随机盐 + HMAC-SHA256 截断标签，未绑定 ConnNonce）三种 OTA 授权协议；
  * - 授权通过后复用现有 BG22 AppLoader 与 nRF NCS MCUmgr SMP 固件传输流程。
  */
 object LegacyOtaTool {
@@ -56,13 +58,14 @@ object LegacyOtaTool {
 
     enum class LegacyOtaProtocol(val label: String, val desc: String) {
         V1("V1 协议", "固定全零 IV + CRC-8（v1.0.0-beta.3 及更早固件）"),
-        V2_INITIAL("初版 V2 协议", "随机盐 + CRC-8（初版 V2 固件）")
+        V2_INITIAL("初版 V2 协议", "随机盐 + CRC-8（初版 V2 固件）"),
+        V2_HMAC("V2 正式版协议（无连接防重放）", "随机盐 + HMAC 认证（加入 ConnNonce 防重放之前的 V2 固件）")
     }
 
     enum class DetectedAdvProtocol(val label: String) {
         V1("V1 固件"),
         V2_INITIAL("初版 V2 固件"),
-        V2_LATEST("最新 V2 固件"),
+        V2_LATEST("V2 正式版 / 最新固件"),
         BOOTLOADER_OTA("Bootloader 模式")
     }
 
@@ -139,6 +142,37 @@ object LegacyOtaTool {
         return out
     }
 
+    /**
+     * V2 正式版（无 ConnNonce）OTA 授权帧（10B）：
+     * [Seq(1B), Salt(3B)] + AES-128-CTR(IV=[Seq,Salt,0..0], [0x6F, 0xFF]) + HMAC-SHA256(AESKey, Header||Cipher)[0..3]
+     */
+    fun buildV2HmacOtaAuthFrame(
+        aesKey: ByteArray,
+        seq: Byte,
+        salt: ByteArray = randomSalt3()
+    ): ByteArray {
+        require(salt.size == 3) { "salt must be 3 bytes" }
+        val plaintext = byteArrayOf(YuiTagProtocol.CMD_OTA_AUTH, YuiTagProtocol.CMD_ACTION_EXEC)
+        val iv = ByteArray(16)
+        iv[0] = seq
+        iv[1] = salt[0]
+        iv[2] = salt[1]
+        iv[3] = salt[2]
+        val cipher = aesCtrWithIv(aesKey, iv, plaintext)
+        val authLen = 4 + cipher.size
+        val out = ByteArray(authLen + 4)
+        out[0] = seq
+        out[1] = salt[0]
+        out[2] = salt[1]
+        out[3] = salt[2]
+        System.arraycopy(cipher, 0, out, 4, cipher.size)
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(aesKey, "HmacSHA256"))
+        mac.update(out, 0, authLen)
+        System.arraycopy(mac.doFinal(), 0, out, authLen, 4)
+        return out
+    }
+
     fun buildLegacyOtaAuthFrame(
         protocol: LegacyOtaProtocol,
         aesKey: ByteArray,
@@ -146,12 +180,13 @@ object LegacyOtaTool {
     ): ByteArray = when (protocol) {
         LegacyOtaProtocol.V1 -> buildV1OtaAuthFrame(aesKey)
         LegacyOtaProtocol.V2_INITIAL -> buildInitialV2OtaAuthFrame(aesKey, seq)
+        LegacyOtaProtocol.V2_HMAC -> buildV2HmacOtaAuthFrame(aesKey, seq)
     }
 
     /**
      * 解析 OTA 授权通知返回状态字节：
      * - V1 固件恒返回 [0x00, status]
-     * - 初版 V2 固件返回 [reqSeq, status]，需校验序号一致
+     * - 初版 V2 / V2 正式版固件返回 [reqSeq, status]，需校验序号一致
      */
     fun parseLegacyAuthResponse(
         protocol: LegacyOtaProtocol,
@@ -161,7 +196,7 @@ object LegacyOtaTool {
         if (value.size < 2) return null
         return when (protocol) {
             LegacyOtaProtocol.V1 -> value[1].toInt() and 0xFF
-            LegacyOtaProtocol.V2_INITIAL -> {
+            LegacyOtaProtocol.V2_INITIAL, LegacyOtaProtocol.V2_HMAC -> {
                 if ((value[0].toInt() and 0xFF) != expectedSeq) null
                 else value[1].toInt() and 0xFF
             }
@@ -678,7 +713,7 @@ object LegacyOtaTool {
                                 if (cont.isActive) cont.resume(Result.success(session))
                             } else {
                                 val hint = if (statusByte == YuiTagProtocol.STATUS_AUTH_ERROR) {
-                                    "，请确认所选协议（V1 / 初版 V2）是否与设备固件匹配"
+                                    "，请确认所选兼容协议是否与设备固件匹配"
                                 } else ""
                                 fail("${YuiTagProtocol.statusDescription(statusByte)}$hint")
                             }
@@ -963,7 +998,7 @@ object LegacyOtaTool {
                                         }
                                     } else {
                                         val hint = if (statusByte == YuiTagProtocol.STATUS_AUTH_ERROR) {
-                                            "，请确认所选协议（V1 / 初版 V2）是否与设备固件匹配"
+                                            "，请确认所选兼容协议是否与设备固件匹配"
                                         } else ""
                                         fail("${YuiTagProtocol.statusDescription(statusByte)}$hint")
                                     }

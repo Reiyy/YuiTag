@@ -89,9 +89,13 @@ Starlight支持**无限**动态密钥的FindMy网络
 ![DeepSeek V4 Flash](https://img.shields.io/badge/DeepSeek_V4_Flash-4D6BFE?logo=deepseek&logoColor=white)
 ![Gemini 3.8 Flash](https://img.shields.io/badge/Gemini_3.8_Flash-8E75B2?logo=googlegemini&logoColor=white)
 ![Gemini 4 Argon](https://img.shields.io/badge/Gemini_4_Argon-8E75B2?logo=googlegemini&logoColor=white)
+![Gemini 4 Hydrogen](https://img.shields.io/badge/Gemini_4_Hydrogen-8E75B2?logo=googlegemini&logoColor=white)
+![Gemini 4 Neon](https://img.shields.io/badge/Gemini_4_Neon-8E75B2?logo=googlegemini&logoColor=white)
+![Gemini 4 Carbon](https://img.shields.io/badge/Gemini_4_Carbon-8E75B2?logo=googlegemini&logoColor=white)
 ![GLM-5.3-Flash](https://img.shields.io/badge/GLM--5.3--Flash-134CFF)
 ![GLM-5.3](https://img.shields.io/badge/GLM--5.3-134CFF)
 ![Claude Opus 4.6](https://img.shields.io/badge/Claude_Opus_4.6-D97757?logo=claude&logoColor=white)
+![Claude Opus 5.5](https://img.shields.io/badge/Claude_Opus_5.5-D97757?logo=claude&logoColor=white)
 ![Kimi K3](https://img.shields.io/badge/Kimi_K3-000000?logo=kimi&logoColor=white)
 
 ## 致谢

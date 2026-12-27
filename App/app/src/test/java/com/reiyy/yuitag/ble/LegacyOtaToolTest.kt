@@ -71,6 +71,35 @@ class LegacyOtaToolTest {
     }
 
     @Test
+    fun buildV2HmacOtaAuthFrame_matchesPreConnNonceFirmwareLayout() {
+        val seq = 0x01.toByte()
+        val salt = byteArrayOf(0xA1.toByte(), 0xB2.toByte(), 0xC3.toByte())
+        val frame = LegacyOtaTool.buildV2HmacOtaAuthFrame(testAesKey, seq, salt)
+        // [Seq(1)][Salt(3)][Cipher(2)][Tag(4)]
+        assertEquals(10, frame.size)
+        assertEquals(seq, frame[0])
+        assertArrayEquals(salt, frame.copyOfRange(1, 4))
+
+        // HMAC-SHA256(AESKey, Header||Cipher)[0..3]，不绑定 ConnNonce
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(testAesKey, "HmacSHA256"))
+        mac.update(frame, 0, 6)
+        assertArrayEquals(mac.doFinal().copyOf(4), frame.copyOfRange(6, 10))
+
+        val iv = ByteArray(16)
+        iv[0] = seq
+        System.arraycopy(salt, 0, iv, 1, 3)
+        val plain = aesCtrDecrypt(testAesKey, iv, frame.copyOfRange(4, 6))
+        assertArrayEquals(byteArrayOf(YuiTagProtocol.CMD_OTA_AUTH, YuiTagProtocol.CMD_ACTION_EXEC), plain)
+
+        assertEquals(
+            YuiTagProtocol.STATUS_SUCCESS,
+            LegacyOtaTool.parseLegacyAuthResponse(LegacyOtaProtocol.V2_HMAC, 1, byteArrayOf(0x01, 0x0A))
+        )
+        assertNull(LegacyOtaTool.parseLegacyAuthResponse(LegacyOtaProtocol.V2_HMAC, 1, byteArrayOf(0x02, 0x0A)))
+    }
+
+    @Test
     fun parseLegacyAuthResponse_distinguishesV1ZeroPrefixAndInitialV2SeqMatch() {
         // V1: 固定返回 [0x00, status]
         assertEquals(
