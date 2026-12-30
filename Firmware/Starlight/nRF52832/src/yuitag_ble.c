@@ -36,6 +36,7 @@
 // ============================================================
 static YuiTagDevice *g_dev;
 static struct bt_conn *g_conn;
+static struct bt_le_ext_adv *s_normal_adv = NULL;
 static bool g_connected = false;
 static bool g_cccd_bind = false;
 static bool g_cccd_cmd  = false;
@@ -424,8 +425,11 @@ static ssize_t read_system_id(struct bt_conn *conn,
 #include <zephyr/bluetooth/hci_vs.h>
 #endif
 
-static void set_adv_tx_power(int8_t power_dbm)
+static int set_adv_tx_power(struct bt_le_ext_adv *adv, int8_t power_dbm)
 {
+    if (!adv) {
+        return -EINVAL;
+    }
     int8_t valid_powers[] = { 4, 3, 0, -4, -8, -12, -16, -20, -40 };
     int8_t selected = -40;
     for (size_t i = 0; i < ARRAY_SIZE(valid_powers); i++) {
@@ -438,32 +442,49 @@ static void set_adv_tx_power(int8_t power_dbm)
 #if defined(BT_HCI_OP_VS_WRITE_TX_POWER_LEVEL)
     struct bt_hci_cp_vs_write_tx_power_level *cp;
     struct net_buf *buf, *rsp = NULL;
+    uint8_t handle = bt_le_ext_adv_get_index(adv);
 
     buf = bt_hci_cmd_alloc(K_FOREVER);
-    if (buf) {
-        cp = net_buf_add(buf, sizeof(*cp));
-        cp->handle_type = BT_HCI_VS_LL_HANDLE_TYPE_ADV;
-        cp->handle = sys_cpu_to_le16(0);
-        cp->tx_power_level = selected;
-
-        int err = bt_hci_cmd_send_sync(BT_HCI_OP_VS_WRITE_TX_POWER_LEVEL, buf, &rsp);
-        if (err) {
-            platform_log("[ADV] Set TX power (%d dBm) failed: %d", selected, err);
-        } else {
-            int8_t actual = selected;
-            if (rsp && rsp->len >= sizeof(struct bt_hci_rp_vs_write_tx_power_level)) {
-                struct bt_hci_rp_vs_write_tx_power_level *rp = (void *)rsp->data;
-                actual = rp->selected_tx_power;
-            }
-            platform_log("[ADV] Set TX power: %d dBm (actual: %d dBm)", selected, actual);
-        }
-        if (rsp) {
-            net_buf_unref(rsp);
-        }
+    if (!buf) {
+        platform_log("[ADV] Set TX power alloc failed (handle=%u)", handle);
+        return -ENOMEM;
     }
+
+    cp = net_buf_add(buf, sizeof(*cp));
+    cp->handle_type = BT_HCI_VS_LL_HANDLE_TYPE_ADV;
+    cp->handle = sys_cpu_to_le16(handle);
+    cp->tx_power_level = selected;
+
+    int err = bt_hci_cmd_send_sync(BT_HCI_OP_VS_WRITE_TX_POWER_LEVEL, buf, &rsp);
+    if (err) {
+        platform_log("[ADV] Set TX power (%d dBm, handle=%u) failed: %d",
+                     selected, handle, err);
+    } else {
+        int8_t actual = selected;
+        if (rsp && rsp->len >= sizeof(struct bt_hci_rp_vs_write_tx_power_level)) {
+            struct bt_hci_rp_vs_write_tx_power_level *rp = (void *)rsp->data;
+            actual = rp->selected_tx_power;
+        }
+        platform_log("[ADV] Set TX power: %d dBm (actual: %d dBm, handle=%u)",
+                     selected, actual, handle);
+    }
+    if (rsp) {
+        net_buf_unref(rsp);
+    }
+    return err;
 #else
     ARG_UNUSED(selected);
+    return 0;
 #endif
+}
+
+static void stop_normal_adv(void)
+{
+    if (s_normal_adv) {
+        bt_le_ext_adv_stop(s_normal_adv);
+        bt_le_ext_adv_delete(s_normal_adv);
+        s_normal_adv = NULL;
+    }
 }
 
 /* 字段布局由 YuiTagCore yuitag_adv 统一构造, 此处仅映射至 Zephyr bt_data */
@@ -508,14 +529,36 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
     opt |= connectable ? BT_LE_ADV_OPT_CONN : BT_LE_ADV_OPT_SCANNABLE;
     struct bt_le_adv_param param = BT_LE_ADV_PARAM_INIT(opt, units, units, NULL);
 
-    int err = bt_le_adv_start(&param, ad, adLen, sd, sdLen);
+    int err = bt_le_ext_adv_create(&param, NULL, &s_normal_adv);
     if (err) {
-        platform_log("[ADV] Start failed: %d", err);
+        platform_log("[ADV] Create failed: %d", err);
+        s_normal_adv = NULL;
         g_adv_failed = true;
         return;
     }
 
-    set_adv_tx_power(dev->txPower);
+    err = bt_le_ext_adv_set_data(s_normal_adv, ad, adLen, sd, sdLen);
+    if (err) {
+        platform_log("[ADV] Set data failed: %d", err);
+        stop_normal_adv();
+        g_adv_failed = true;
+        return;
+    }
+
+    err = set_adv_tx_power(s_normal_adv, dev->txPower);
+    if (err) {
+        stop_normal_adv();
+        g_adv_failed = true;
+        return;
+    }
+
+    err = bt_le_ext_adv_start(s_normal_adv, BT_LE_EXT_ADV_START_DEFAULT);
+    if (err) {
+        platform_log("[ADV] Start failed: %d", err);
+        stop_normal_adv();
+        g_adv_failed = true;
+        return;
+    }
 
     g_adv_failed = false;
     platform_log("[ADV] Mode=%s connectable=%d interval=%dms txPower=%d",
@@ -525,7 +568,7 @@ static void start_advertising(YuiTagDevice *dev, bool connectable)
 void yuitag_ble_update_advertising(YuiTagDevice *dev, bool rebuild_data)
 {
     (void)rebuild_data;
-    bt_le_adv_stop();
+    stop_normal_adv();
     start_advertising(dev, !g_connected);
 }
 
