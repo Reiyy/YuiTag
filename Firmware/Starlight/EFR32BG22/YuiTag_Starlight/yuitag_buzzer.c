@@ -179,7 +179,10 @@ void buzzer_set_volume(uint8_t volume_pct)
     bool was_on = s_buzzer_on;
     if (!was_on) { TIMER_Enable(TIMER0, true); }
     timer_apply();
-    if (!was_on) { TIMER_Enable(TIMER0, false); }
+    if (!was_on) {
+        TIMER_Enable(TIMER0, false);
+        CMU->CLKEN0_CLR = CMU_CLKEN0_TIMER0;
+    }
 }
 
 /* --- 旋律播放引擎 (非阻塞调度) --- */
