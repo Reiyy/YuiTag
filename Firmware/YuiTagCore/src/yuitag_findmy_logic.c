@@ -19,6 +19,7 @@ static uint8_t  s_seed[FINDMY_SEED_LEN];
 static bool     s_seed_loaded = false;
 
 static bool     s_time_synced = false;
+static bool     s_time_synced_persisted = false;
 static bool     s_time_live_synced = false;
 static uint32_t s_base_unix_time = 0;
 static uint64_t s_base_ms = 0;
@@ -27,6 +28,7 @@ static uint64_t s_last_persist_ms = 0;
 static uint32_t s_cached_period = 0;
 static uint8_t  s_cached_key[FINDMY_KEY_LEN];
 static bool     s_key_valid = false;
+static bool     s_key_applied = false;
 
 static uint8_t  s_status_byte = 0;
 static uint8_t  s_counter = 0;
@@ -39,6 +41,7 @@ static bool     s_period_persist_pending = false;
 static void load_time_state(void)
 {
     bool synced = platform_storage_load_bool(NVM3_KEY_FINDMY_TIME_SYNCED, false);
+    s_time_synced_persisted = synced;
 
     if (synced) {
         uint32_t storedTime = 0;
@@ -65,7 +68,10 @@ static void load_time_state(void)
 
 static void save_time_state(void)
 {
-    platform_storage_save_bool(NVM3_KEY_FINDMY_TIME_SYNCED, s_time_synced);
+    if (s_time_synced != s_time_synced_persisted) {
+        platform_storage_save_bool(NVM3_KEY_FINDMY_TIME_SYNCED, s_time_synced);
+        s_time_synced_persisted = s_time_synced;
+    }
     if (s_time_synced) {
         platform_storage_save_bytes(NVM3_KEY_FINDMY_BASE_TIME,
                                     (uint8_t *)&s_base_unix_time, sizeof(s_base_unix_time));
@@ -117,6 +123,7 @@ bool yuitag_findmy_time_sync(uint32_t unix_time)
     s_time_synced = true;
     s_time_live_synced = true;
     s_key_valid = false;
+    s_key_applied = false;
 
     // 仅在首次同步或时间偏差 >= 60s 时标记待落盘，交由事件循环异步写 Flash，避免阻塞 BT_RX 线程
     if (!was_synced || diff >= 60) {
@@ -136,8 +143,12 @@ void yuitag_findmy_persist_time(void)
         return;
     }
 
+    if (!s_time_persist_pending && !s_advertising) {
+        return;
+    }
+
     uint64_t now = platform_ticks64();
-    uint64_t interval_ms = (uint64_t)FINDMY_TIME_PERSIST_INTERVAL_SEC * 1000ULL;
+    uint64_t interval_ms = (uint64_t)s_period_seconds * 1000ULL;
     if (!s_time_persist_pending && (now - s_last_persist_ms) < interval_ms) {
         return;
     }
@@ -199,8 +210,10 @@ void yuitag_findmy_clear_seed(void)
 
     s_seed_loaded = false;
     s_key_valid = false;
+    s_key_applied = false;
     s_cached_period = 0;
     s_time_synced = false;
+    s_time_synced_persisted = false;
     s_time_live_synced = false;
     s_base_unix_time = 0;
     s_base_ms = 0;
@@ -278,6 +291,7 @@ void yuitag_findmy_set_period(uint32_t seconds)
     s_period_seconds = seconds;
     s_period_persist_pending = true;
     s_key_valid = false;
+    s_key_applied = false;
     platform_log("[FINDMY] Period set to %lu sec (persist queued)", seconds);
 }
 
@@ -341,15 +355,18 @@ static bool ensure_key_for_period(uint32_t period)
     }
     s_cached_period = period;
     s_key_valid = true;
+    s_key_applied = false;
     return true;
 }
 
 static bool apply_key(const uint8_t key[FINDMY_KEY_LEN])
 {
     if (!platform_findmy_adv_start(key, s_status_byte)) {
+        s_key_applied = false;
         s_last_error = 3;
         return false;
     }
+    s_key_applied = true;
     return true;
 }
 
@@ -364,22 +381,25 @@ void yuitag_findmy_tick(void)
         return;
     }
 
-    s_counter = (s_counter + 1) & 0x3F;
-    s_status_byte = (s_status_byte & 0xC0) | s_counter;
-
-    if (s_key_valid) {
-        platform_findmy_adv_update_data(s_cached_key, s_status_byte);
-    }
-
-    if (s_key_valid && period == s_cached_period) {
+    bool period_changed = (!s_key_valid || period != s_cached_period);
+    if (!period_changed && s_key_applied) {
         return;
     }
 
-    if (!ensure_key_for_period(period)) {
+    if (period_changed) {
+        s_key_applied = false;
+        if (!ensure_key_for_period(period)) {
+            return;
+        }
+        s_counter = (s_counter + 1) & 0x3F;
+        s_status_byte = (s_status_byte & 0xC0) | s_counter;
+    }
+
+    if (!apply_key(s_cached_key)) {
         return;
     }
 
-    apply_key(s_cached_key);
+    s_last_error = 0;
     platform_log("[FINDMY] Period %u, key rotated", period);
 }
 
@@ -403,7 +423,7 @@ void yuitag_findmy_update_battery(uint8_t battery_percent)
 
     s_status_byte = battery_bits | (s_status_byte & 0x3F);
 
-    if (s_advertising && s_key_valid) {
+    if (s_advertising && s_key_valid && s_key_applied) {
         platform_findmy_adv_update_data(s_cached_key, s_status_byte);
         platform_log("[FINDMY] Battery updated: %d%% -> bits=0x%02X",
                      battery_percent, battery_bits);
@@ -424,7 +444,7 @@ static bool start_advertising(void)
     }
 
     s_counter = 0;
-    s_status_byte = 0;
+    s_status_byte &= 0xC0;
 
     if (s_time_synced) {
         uint32_t period = yuitag_findmy_get_current_period();
@@ -487,6 +507,7 @@ void yuitag_findmy_disable(void)
 
     s_advertising = false;
     s_key_valid = false;
+    s_key_applied = false;
     platform_log("[FINDMY] Disabled");
 }
 
@@ -494,7 +515,9 @@ void yuitag_findmy_init(void)
 {
     s_advertising = false;
     s_key_valid = false;
+    s_key_applied = false;
     s_cached_period = 0;
+    s_time_synced_persisted = false;
     s_time_live_synced = false;
     load_or_generate_seed();
     load_time_state();
