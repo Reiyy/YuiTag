@@ -19,6 +19,8 @@ import com.reiyy.yuitag.ui.screens.DeviceConfigScreen
 import com.reiyy.yuitag.ui.screens.DetailScreen
 import com.reiyy.yuitag.ui.screens.DevOptionsScreen
 import com.reiyy.yuitag.ui.screens.FindScreen
+import com.reiyy.yuitag.ui.screens.LegacyOtaScreen
+import com.reiyy.yuitag.ui.screens.LegacyUidMigrationScreen
 import com.reiyy.yuitag.ui.screens.LocationHistoryScreen
 import com.reiyy.yuitag.ui.screens.ManualImportScreen
 import com.reiyy.yuitag.ui.screens.MonitoredDevicesScreen
@@ -60,6 +62,9 @@ object Routes {
     const val SETTINGS_MAP = "settings/map"
     const val SETTINGS_QUERY = "settings/query"
     const val SETTINGS_BACKUP = "settings/backup"
+    // [临时迁移工具 - 后续版本可整体移除]
+    const val LEGACY_UID_MIGRATION = "settings/backup/uid_migration"
+    const val LEGACY_OTA = "settings/backup/legacy_ota"
     const val SETTINGS_MONITORED_DEVICES = "settings/monitored_devices"
     const val SETTINGS_SAFE_WIFI = "settings/safe_wifi"
     const val ABOUT = "about"
@@ -286,6 +291,25 @@ fun YuiTagNavGraph(
 
         composable(Routes.SETTINGS_BACKUP) {
             SettingsBackupScreen(
+                repository = repository,
+                onBack = { navController.popBackStack() },
+                onNavigateToUidMigration = { navController.navigate(Routes.LEGACY_UID_MIGRATION) },
+                onNavigateToLegacyOta = { navController.navigate(Routes.LEGACY_OTA) }
+            )
+        }
+
+        // [临时迁移工具 - 后续版本可整体移除]
+        composable(Routes.LEGACY_UID_MIGRATION) {
+            LegacyUidMigrationScreen(
+                repository = repository,
+                isStartupIntercept = false,
+                onFinish = { navController.popBackStack() }
+            )
+        }
+
+        // [临时迁移工具 - 后续版本可整体移除]
+        composable(Routes.LEGACY_OTA) {
+            LegacyOtaScreen(
                 repository = repository,
                 onBack = { navController.popBackStack() }
             )

@@ -3,35 +3,54 @@ package com.reiyy.yuitag.ble
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * 加密工具：ECDH 密钥协商 + AES-128-CTR + CRC-8
- * 支持设备配对认证、控制指令加密以及 Find My 广播载荷解密
+ * 加密工具：ECDH 密钥协商 + AES-128-CTR + HMAC-SHA256
+ * 支持设备配对认证、控制指令加密认证以及 Find My 广播载荷解密
  */
 object CryptoUtils {
     private const val TAG = "YuiTagCrypto"
 
-    // Find My 派生域分隔常量：必须与固件 yuitag_config.h 的 FINDMY_DERIVE_INFO 保持一致
+    // Find My 派生域分隔常量：须与固件 yuitag_config_common.h 的 FINDMY_DERIVE_INFO 一致
     private const val FINDMY_DERIVE_INFO = "ciallo"
 
-    // --- CRC-8 (多项式 0x07) ---
-    fun crc8(data: ByteArray, offset: Int = 0, len: Int = data.size - offset): Byte {
-        var crc: Int = 0x00
-        for (i in offset until offset + len) {
-            crc = crc xor (data[i].toInt() and 0xFF)
-            for (j in 0 until 8) {
-                crc = if ((crc and 0x80) != 0) ((crc shl 1) xor 0x07) and 0xFF else (crc shl 1) and 0xFF
-            }
+    private val secureRandom = SecureRandom()
+
+    // --- HMAC-SHA256 截断 4 字节认证标签 ---
+    fun hmacSha256Tag4WithNonce(
+        aesKey: ByteArray,
+        connNonce: ByteArray,
+        data: ByteArray,
+        offset: Int = 0,
+        len: Int = data.size - offset
+    ): ByteArray {
+        require(connNonce.size == YuiTagProtocol.V2_CONN_NONCE_LEN) {
+            "connNonce must be ${YuiTagProtocol.V2_CONN_NONCE_LEN} bytes"
         }
-        return crc.toByte()
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(aesKey, "HmacSHA256"))
+        mac.update(connNonce)
+        if (len > 0) {
+            mac.update(data, offset, len)
+        }
+        return mac.doFinal().copyOf(YuiTagProtocol.V2_TAG_LEN)
     }
 
-    fun crc8(data: ByteArray): Byte = crc8(data, 0, data.size)
+    fun hmacSha256Tag4(aesKey: ByteArray, data: ByteArray, offset: Int = 0, len: Int = data.size - offset): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(aesKey, "HmacSHA256"))
+        if (len > 0) {
+            mac.update(data, offset, len)
+        }
+        return mac.doFinal().copyOf(YuiTagProtocol.V2_TAG_LEN)
+    }
 
     // --- ECDH 密钥对 (secp256r1 / P-256) ---
     data class EcdhKeyPair(
@@ -75,7 +94,7 @@ object CryptoUtils {
 
     /**
      * 从原始 65 字节未压缩公钥重建 ECPublicKey
-     * 固件通过 mbedtls_ecp_point_write_binary 导出该格式
+     * 对应固件导出的 [0x04 || X(32) || Y(32)] 格式
      */
     fun reconstructPublicKey(rawPoint: ByteArray): java.security.PublicKey {
         FileLog.hex("Crypto", "Tag公钥", rawPoint)
@@ -117,215 +136,255 @@ object CryptoUtils {
     }
 
     // --- AES-128-CTR ---
-    // 固定全零 IV：Tag 控制帧短且 BLE 链路层已加密
-    private val FIXED_IV = ByteArray(16)
-
-    fun aesCtrEncrypt(key: ByteArray, plaintext: ByteArray): ByteArray {
+    fun aesCtrEncryptWithIv(key: ByteArray, iv: ByteArray, plaintext: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/CTR/NoPadding")
         val secretKey = SecretKeySpec(key, "AES")
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey, IvParameterSpec(FIXED_IV))
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey, IvParameterSpec(iv))
         val result = cipher.doFinal(plaintext)
-        FileLog.d("Crypto", "AES加密 明文${plaintext.toHex()} → 密文${result.toHex()}")
+        FileLog.d("Crypto", "AES加密 IV=${iv.take(4).toByteArray().toHex()} 明文${plaintext.toHex()} → 密文${result.toHex()}")
         return result
     }
 
-    fun aesCtrDecrypt(key: ByteArray, ciphertext: ByteArray): ByteArray {
-        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
-        val secretKey = SecretKeySpec(key, "AES")
-        cipher.init(Cipher.DECRYPT_MODE, secretKey, IvParameterSpec(FIXED_IV))
-        val result = cipher.doFinal(ciphertext)
-        FileLog.d("Crypto", "AES解密 密文${ciphertext.toHex()} → 明文${result.toHex()}")
-        return result
+    /** 构建获取连接级挑战字 (ConnNonce) 明文握手帧: [0x00, 0x05] */
+    fun buildGetNonceFrame(): ByteArray =
+        byteArrayOf(0x00.toByte(), YuiTagProtocol.CMD_GET_NONCE)
+
+    /** 解析 ConnNonce 握手通知: [0x00, STATUS_SUCCESS(0x0A), ConnNonce(8B)] */
+    fun parseGetNonceResponse(resp: ByteArray?): ByteArray? {
+        if (resp == null ||
+            resp.size != 2 + YuiTagProtocol.V2_CONN_NONCE_LEN ||
+            YuiTagProtocol.extractSeq(resp) != 0 ||
+            !YuiTagProtocol.isNotificationSuccess(resp)
+        ) {
+            return null
+        }
+        return resp.copyOfRange(2, 2 + YuiTagProtocol.V2_CONN_NONCE_LEN)
+    }
+
+    /** V2 随机盐 + 连接挑战字加密与认证 */
+    fun encryptFrameV2(plaintext: ByteArray, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val salt = ByteArray(3)
+        secureRandom.nextBytes(salt)
+        return encryptFrameV2WithSalt(plaintext, aesKey, seq, salt, connNonce)
+    }
+
+    internal fun encryptFrameV2WithSalt(
+        plaintext: ByteArray,
+        aesKey: ByteArray,
+        seq: Byte,
+        salt: ByteArray,
+        connNonce: ByteArray
+    ): ByteArray {
+        require(salt.size == 3) { "salt must be 3 bytes" }
+        require(connNonce.size == YuiTagProtocol.V2_CONN_NONCE_LEN) {
+            "connNonce must be ${YuiTagProtocol.V2_CONN_NONCE_LEN} bytes"
+        }
+        val iv = ByteArray(16)
+        iv[0] = seq
+        iv[1] = salt[0]
+        iv[2] = salt[1]
+        iv[3] = salt[2]
+        System.arraycopy(connNonce, 0, iv, YuiTagProtocol.V2_HEADER_LEN, YuiTagProtocol.V2_CONN_NONCE_LEN)
+        val cipher = aesCtrEncryptWithIv(aesKey, iv, plaintext)
+        val authLen = YuiTagProtocol.V2_HEADER_LEN + cipher.size
+        val out = ByteArray(authLen + YuiTagProtocol.V2_TAG_LEN)
+        out[0] = seq
+        out[1] = salt[0]
+        out[2] = salt[1]
+        out[3] = salt[2]
+        System.arraycopy(cipher, 0, out, YuiTagProtocol.V2_HEADER_LEN, cipher.size)
+        val tag4 = hmacSha256Tag4WithNonce(aesKey, connNonce, out, 0, authLen)
+        System.arraycopy(tag4, 0, out, authLen, YuiTagProtocol.V2_TAG_LEN)
+        return out
     }
 
     // --- GATT 帧构建 ---
-    // 帧格式: [CMD][Action(可选)][CRC] → AES 加密
-    /** 构建绑定验证帧: [0x56][CRC] → AES 加密 */
-    fun buildBindVerifyFrame(aesKey: ByteArray): ByteArray {
-        val plaintext = byteArrayOf(YuiTagProtocol.CMD_BIND_VERIFY, 0x00.toByte())
-        plaintext[1] = crc8(plaintext, 0, 1)
-        FileLog.d(TAG, "构建绑定验证帧: CMD=0x56 CRC=0x${plaintext[1].toHex()}")
-        return aesCtrEncrypt(aesKey, plaintext)
+    // 帧格式: [Seq(1B), Salt(3B)] + AES_CTR(IV=[Seq,Salt,ConnNonce(8B),0..0(4B)], [CMD][Payload...]) + HMAC4
+    fun buildBindVerifyFrame(aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = byteArrayOf(YuiTagProtocol.CMD_BIND_VERIFY, YuiTagProtocol.CMD_ACTION_EXEC)
+        FileLog.d(TAG, "构建绑定验证帧: CMD=0x56 seq=0x${seq.toHex()}")
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    fun buildCommandFrame(cmdId: Byte, action: Byte, aesKey: ByteArray): ByteArray {
-        val plaintext = byteArrayOf(cmdId, action, 0x00.toByte())
-        plaintext[2] = crc8(plaintext, 0, 2)
-        FileLog.d(TAG, "构建指令帧: CMD=0x${cmdId.toHex()} Act=0x${action.toHex()} CRC=0x${plaintext[2].toHex()}")
-        return aesCtrEncrypt(aesKey, plaintext)
+    fun buildCommandFrame(cmdId: Byte, action: Byte, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = byteArrayOf(cmdId, action)
+        FileLog.d(TAG, "构建指令帧: CMD=0x${cmdId.toHex()} Act=0x${action.toHex()} seq=0x${seq.toHex()}")
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建解绑指令帧: [0x7F][0xFF][CRC] → AES 加密 */
-    fun buildUnbindFrame(aesKey: ByteArray): ByteArray {
-        val plaintext = byteArrayOf(YuiTagProtocol.CMD_ID_UNBIND, YuiTagProtocol.CMD_ACTION_EXEC, 0x00.toByte())
-        plaintext[2] = crc8(plaintext, 0, 2)
-        FileLog.d(TAG, "构建解绑帧: CMD=0x7F Act=0xFF CRC=0x${plaintext[2].toHex()}")
-        return aesCtrEncrypt(aesKey, plaintext)
+    fun buildUnbindFrame(aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = byteArrayOf(YuiTagProtocol.CMD_ID_UNBIND, YuiTagProtocol.CMD_ACTION_EXEC)
+        FileLog.d(TAG, "构建解绑帧: CMD=0x7F Act=0xFF")
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建心跳指令帧: [0x06][0xFF][CRC] → AES 加密 */
-    fun buildHeartbeatFrame(aesKey: ByteArray): ByteArray {
-        val plaintext = byteArrayOf(YuiTagProtocol.CMD_ID_HEARTBEAT, YuiTagProtocol.CMD_ACTION_EXEC, 0x00.toByte())
-        plaintext[2] = crc8(plaintext, 0, 2)
-        return aesCtrEncrypt(aesKey, plaintext)
+    fun buildHeartbeatFrame(aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = byteArrayOf(YuiTagProtocol.CMD_ID_HEARTBEAT, YuiTagProtocol.CMD_ACTION_EXEC)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建名称写入帧: [0x4E][Name(n)][CRC] → AES 加密 */
-    fun buildNameWriteFrame(name: String, aesKey: ByteArray): ByteArray {
+    /** 构建名称写入帧: [0x4E][Name(n)] */
+    fun buildNameWriteFrame(name: String, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
         val nameBytes = name.toByteArray(Charsets.UTF_8)
-        val plaintext = ByteArray(1 + nameBytes.size + 1)
+        val plaintext = ByteArray(1 + nameBytes.size)
         plaintext[0] = YuiTagProtocol.CMD_NAME_WRITE
         System.arraycopy(nameBytes, 0, plaintext, 1, nameBytes.size)
-        plaintext[plaintext.size - 1] = crc8(plaintext, 0, plaintext.size - 1)
         FileLog.d(TAG, "构建名称写入帧: Name=$name")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建连接间隔配置帧: [0x54][Interval(2B LE)][CRC] → AES 加密 */
-    fun buildIntervalWriteFrame(intervalMs: Int, aesKey: ByteArray): ByteArray {
-        val plaintext = ByteArray(4)
+    /** 构建常规广播间隔配置帧: [0x54][Interval(2B LE)] */
+    fun buildIntervalWriteFrame(intervalMs: Int, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = ByteArray(3)
         plaintext[0] = YuiTagProtocol.CMD_INTERVAL_CONFIG
         plaintext[1] = (intervalMs and 0xFF).toByte()
         plaintext[2] = ((intervalMs shr 8) and 0xFF).toByte()
-        plaintext[3] = crc8(plaintext, 0, 3)
         FileLog.d(TAG, "构建间隔配置帧: Interval=${intervalMs}ms")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建查找模式间隔配置帧: [0x46][Interval(2B LE)][CRC] → AES 加密 */
-    fun buildFindIntervalWriteFrame(intervalMs: Int, aesKey: ByteArray): ByteArray {
-        val plaintext = ByteArray(4)
+    /** 构建查找模式间隔配置帧: [0x46][Interval(2B LE)] */
+    fun buildFindIntervalWriteFrame(intervalMs: Int, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = ByteArray(3)
         plaintext[0] = YuiTagProtocol.CMD_FIND_INTERVAL_CONFIG
         plaintext[1] = (intervalMs and 0xFF).toByte()
         plaintext[2] = ((intervalMs shr 8) and 0xFF).toByte()
-        plaintext[3] = crc8(plaintext, 0, 3)
         FileLog.d(TAG, "构建查找间隔配置帧: Interval=${intervalMs}ms")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建发射功率配置帧: [0x58][TxPower(1B)][CRC] → AES 加密 */
-    fun buildTxPowerConfigFrame(txPowerDbm: Int, aesKey: ByteArray): ByteArray {
-        val plaintext = ByteArray(3)
-        plaintext[0] = YuiTagProtocol.CMD_TX_POWER_CONFIG
-        plaintext[1] = txPowerDbm.toByte()
-        plaintext[2] = crc8(plaintext, 0, 2)
+    fun buildTxPowerConfigFrame(txPowerDbm: Int, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = byteArrayOf(YuiTagProtocol.CMD_TX_POWER_CONFIG, txPowerDbm.toByte())
         FileLog.d(TAG, "构建发射功率配置帧: TxPower=${txPowerDbm}dBm")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建 Find My 发射功率配置帧: [0x65][TxPower(1B)][CRC] → AES 加密 */
-    fun buildFindMyTxPowerConfigFrame(txPowerDbm: Int, aesKey: ByteArray): ByteArray {
-        val plaintext = ByteArray(3)
-        plaintext[0] = YuiTagProtocol.CMD_FINDMY_TX_POWER_CONFIG
-        plaintext[1] = txPowerDbm.toByte()
-        plaintext[2] = crc8(plaintext, 0, 2)
+    fun buildFindMyTxPowerConfigFrame(txPowerDbm: Int, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = byteArrayOf(YuiTagProtocol.CMD_FINDMY_TX_POWER_CONFIG, txPowerDbm.toByte())
         FileLog.d(TAG, "构建FindMy发射功率配置帧: TxPower=${txPowerDbm}dBm")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建 Find My 广播间隔配置帧: [0x67][Interval(2B LE)][CRC] → AES 加密 */
-    fun buildFindMyIntervalConfigFrame(intervalMs: Int, aesKey: ByteArray): ByteArray {
-        val plaintext = ByteArray(4)
+    /** 构建 Find My 广播间隔配置帧: [0x67][Interval(2B LE)] */
+    fun buildFindMyIntervalConfigFrame(intervalMs: Int, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = ByteArray(3)
         plaintext[0] = YuiTagProtocol.CMD_FINDMY_INTERVAL_CONFIG
         plaintext[1] = (intervalMs and 0xFF).toByte()
         plaintext[2] = ((intervalMs shr 8) and 0xFF).toByte()
-        plaintext[3] = crc8(plaintext, 0, 3)
         FileLog.d(TAG, "构建FindMy广播间隔配置帧: Interval=${intervalMs}ms")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建 OTA 授权帧: [0x6F][0xFF][CRC] → AES 加密 */
-    fun buildOtaAuthFrame(aesKey: ByteArray): ByteArray {
-        val plaintext = byteArrayOf(YuiTagProtocol.CMD_OTA_AUTH, YuiTagProtocol.CMD_ACTION_EXEC, 0x00.toByte())
-        plaintext[2] = crc8(plaintext, 0, 2)
-        FileLog.d(TAG, "构建OTA授权帧: CMD=0x6F Act=0xFF CRC=0x${plaintext[2].toHex()}")
-        return aesCtrEncrypt(aesKey, plaintext)
+    /** 构建批量参数写入帧: [0x70][SubOp(1B)][Len(1B)][Val(nB)]... */
+    fun buildBatchParamWriteFrame(
+        items: List<Pair<Byte, ByteArray>>,
+        aesKey: ByteArray,
+        seq: Byte,
+        connNonce: ByteArray
+    ): ByteArray {
+        val bodyLen = items.sumOf { 2 + it.second.size }
+        val plaintext = ByteArray(1 + bodyLen)
+        plaintext[0] = YuiTagProtocol.CMD_PARAM_BATCH_WRITE
+        var offset = 1
+        for ((subOp, value) in items) {
+            plaintext[offset++] = subOp
+            plaintext[offset++] = value.size.toByte()
+            System.arraycopy(value, 0, plaintext, offset, value.size)
+            offset += value.size
+        }
+        FileLog.d(TAG, "构建批量参数写入帧(0x70): items=${items.size} len=${plaintext.size}")
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建电池状态查询帧: [0x50][0x01][CRC] → AES 加密 */
-    fun buildBatteryRequestFrame(aesKey: ByteArray): ByteArray {
-        val plaintext = byteArrayOf(YuiTagProtocol.CMD_BATTERY, YuiTagProtocol.CMD_ACTION_ON, 0x00.toByte())
-        plaintext[2] = crc8(plaintext, 0, 2)
+    fun buildOtaAuthFrame(aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = byteArrayOf(YuiTagProtocol.CMD_OTA_AUTH, YuiTagProtocol.CMD_ACTION_EXEC)
+        FileLog.d(TAG, "构建OTA授权帧: CMD=0x6F Act=0xFF")
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
+    }
+
+    fun buildBatteryRequestFrame(aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = byteArrayOf(YuiTagProtocol.CMD_BATTERY, YuiTagProtocol.CMD_ACTION_ON)
         FileLog.d(TAG, "构建电池请求帧: CMD=0x50")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建 Find My 开关帧: [0x60][action][CRC] → AES 加密 */
-    fun buildFindMyEnableFrame(enabled: Boolean, aesKey: ByteArray): ByteArray {
+    fun buildFindMyEnableFrame(enabled: Boolean, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
         val action = if (enabled) YuiTagProtocol.CMD_ACTION_ON else YuiTagProtocol.CMD_ACTION_OFF
-        val plaintext = byteArrayOf(YuiTagProtocol.FINDMY_ENABLE, action, 0x00.toByte())
-        plaintext[2] = crc8(plaintext, 0, 2)
+        val plaintext = byteArrayOf(YuiTagProtocol.FINDMY_ENABLE, action)
         FileLog.d(TAG, "构建FindMy帧: enabled=$enabled")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建 Find My 时间同步帧: [0x62][timestamp(4 LE)][CRC] → AES 加密 */
-    fun buildFindMyTimeSyncFrame(unixTime: Long, aesKey: ByteArray): ByteArray {
-        val plaintext = ByteArray(6)
+    /** 构建 Find My 时间同步帧: [0x62][timestamp(4 LE)] */
+    fun buildFindMyTimeSyncFrame(unixTime: Long, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = ByteArray(5)
         plaintext[0] = YuiTagProtocol.CMD_FINDMY_TIME_SYNC
         plaintext[1] = (unixTime and 0xFF).toByte()
         plaintext[2] = ((unixTime shr 8) and 0xFF).toByte()
         plaintext[3] = ((unixTime shr 16) and 0xFF).toByte()
         plaintext[4] = ((unixTime shr 24) and 0xFF).toByte()
-        plaintext[5] = crc8(plaintext, 0, 5)
         FileLog.d(TAG, "构建FindMy TIME_SYNC帧: unix=$unixTime")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建 Find My 状态查询帧: [0x63][0x01][CRC] → AES 加密 */
-    fun buildFindMyStatusFrame(aesKey: ByteArray): ByteArray {
-        val plaintext = byteArrayOf(YuiTagProtocol.CMD_FINDMY_STATUS, YuiTagProtocol.CMD_ACTION_ON, 0x00.toByte())
-        plaintext[2] = crc8(plaintext, 0, 2)
+    fun buildFindMyStatusFrame(aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = byteArrayOf(YuiTagProtocol.CMD_FINDMY_STATUS, YuiTagProtocol.CMD_ACTION_ON)
         FileLog.d(TAG, "构建FindMy STATUS帧")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建 Find My 轮换周期配置帧: [0x64][index(1)][CRC] → AES 加密 */
-    fun buildFindMyPeriodConfigFrame(periodIndex: Int, aesKey: ByteArray): ByteArray {
-        val plaintext = byteArrayOf(YuiTagProtocol.CMD_FINDMY_PERIOD_CONFIG, periodIndex.toByte(), 0x00.toByte())
-        plaintext[2] = crc8(plaintext, 0, 2)
+    fun buildFindMyPeriodConfigFrame(periodIndex: Int, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
+        val plaintext = byteArrayOf(YuiTagProtocol.CMD_FINDMY_PERIOD_CONFIG, periodIndex.toByte())
         FileLog.d(TAG, "构建FindMy PERIOD_CONFIG帧: index=$periodIndex")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建 Find My 固定密钥同步 START 帧: [0x66][0x01][Total(1B)][0x00][CRC] → AES 加密 */
-    fun buildKeysSyncStartFrame(total: Int, aesKey: ByteArray): ByteArray {
+    /** 构建 Find My 固定密钥同步 START 帧: [0x66][0x01][Total(1B)][0x00] */
+    fun buildKeysSyncStartFrame(total: Int, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
         val plaintext = byteArrayOf(
             YuiTagProtocol.CMD_FINDMY_KEYS_SYNC,
             YuiTagProtocol.SUB_OP_KEYS_START,
             total.toByte(),
-            0x00.toByte(),
             0x00.toByte()
         )
-        plaintext[4] = crc8(plaintext, 0, 4)
         FileLog.d(TAG, "构建KeysSync START帧: total=$total")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建 Find My 固定密钥同步 DATA 帧: [0x66][0x02][Index(1B)][PubKeyX(28B)][CRC] → AES 加密 */
-    fun buildKeysSyncDataFrame(index: Int, pubKeyX: ByteArray, aesKey: ByteArray): ByteArray {
-        require(pubKeyX.size == 28) { "pubKeyX must be 28 bytes" }
-        val plaintext = ByteArray(3 + 28 + 1)
+    /** 构建批量公钥同步帧: [0x66][0x02][StartIndex(1B)][KeyCount(1B)][PubKeyX*N] */
+    fun buildKeysSyncBatchDataFrame(
+        startIndex: Int,
+        pubKeysX: List<ByteArray>,
+        aesKey: ByteArray,
+        seq: Byte,
+        connNonce: ByteArray
+    ): ByteArray {
+        require(pubKeysX.isNotEmpty() && pubKeysX.all { it.size == 28 }) { "each pubKeyX must be 28 bytes" }
+        val count = pubKeysX.size
+        val plaintext = ByteArray(4 + count * 28)
         plaintext[0] = YuiTagProtocol.CMD_FINDMY_KEYS_SYNC
         plaintext[1] = YuiTagProtocol.SUB_OP_KEYS_DATA
-        plaintext[2] = index.toByte()
-        System.arraycopy(pubKeyX, 0, plaintext, 3, 28)
-        plaintext[31] = crc8(plaintext, 0, 31)
-        return aesCtrEncrypt(aesKey, plaintext)
+        plaintext[2] = startIndex.toByte()
+        plaintext[3] = count.toByte()
+        var offset = 4
+        for (keyX in pubKeysX) {
+            System.arraycopy(keyX, 0, plaintext, offset, 28)
+            offset += 28
+        }
+        FileLog.d(TAG, "构建KeysSync批量DATA帧: startIndex=$startIndex count=$count")
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
-    /** 构建 Find My 固定密钥同步 FINISH 帧: [0x66][0x03][Total(1B)][0x00][CRC] → AES 加密 */
-    fun buildKeysSyncFinishFrame(total: Int, aesKey: ByteArray): ByteArray {
+    /** 构建 Find My 固定密钥同步 FINISH 帧: [0x66][0x03][Total(1B)][0x00] */
+    fun buildKeysSyncFinishFrame(total: Int, aesKey: ByteArray, seq: Byte, connNonce: ByteArray): ByteArray {
         val plaintext = byteArrayOf(
             YuiTagProtocol.CMD_FINDMY_KEYS_SYNC,
             YuiTagProtocol.SUB_OP_KEYS_FINISH,
             total.toByte(),
-            0x00.toByte(),
             0x00.toByte()
         )
-        plaintext[4] = crc8(plaintext, 0, 4)
         FileLog.d(TAG, "构建KeysSync FINISH帧: total=$total")
-        return aesCtrEncrypt(aesKey, plaintext)
+        return encryptFrameV2(plaintext, aesKey, seq, connNonce)
     }
 
     /** 固定 Find My 密钥实体模型 (供低配版 Sparks 轮换与解密使用) */
@@ -411,7 +470,7 @@ object CryptoUtils {
     /**
      * 根据种子与周期索引派生 secp224r1 私钥
      * privateKey(28) = SHA256(seed(32) || period_index_le(4) || FINDMY_DERIVE_INFO)[0:28]
-     * FINDMY_DERIVE_INFO 须与固件 yuitag_config.h 保持一致
+     * FINDMY_DERIVE_INFO 须与固件 yuitag_config_common.h 一致
      */
     fun deriveFindMyPrivateKey(seed: ByteArray, periodIndex: Long): ByteArray {
         val info = FINDMY_DERIVE_INFO.toByteArray(Charsets.UTF_8)
@@ -441,29 +500,19 @@ object CryptoUtils {
 
     // --- 状态通知解析 ---
 
-    /** 解析参数通道返回的 Find My 状态响应: [0x63][synced(1)][time(4)][period(4)] */
+    /** 解析 CMD 通道返回的统一 Find My 状态响应: [Seq(1B)][Status(1B)][synced(1B)][time(4B LE)][period(4B LE)] */
     fun parseFindMyStatusResponse(data: ByteArray): YuiTagProtocol.FindMyStatus? {
-        if (data.size < 10 || data[0] != YuiTagProtocol.CMD_FINDMY_STATUS) return null
-        val synced = data[1].toInt() != 0
-        val time = ((data[2].toLong() and 0xFF) or
-                    ((data[3].toLong() and 0xFF) shl 8) or
-                    ((data[4].toLong() and 0xFF) shl 16) or
-                    ((data[5].toLong() and 0xFF) shl 24))
-        val period = ((data[6].toLong() and 0xFF) or
-                      ((data[7].toLong() and 0xFF) shl 8) or
-                      ((data[8].toLong() and 0xFF) shl 16) or
-                      ((data[9].toLong() and 0xFF) shl 24))
+        if (data.size < 11 || !YuiTagProtocol.isNotificationSuccess(data)) return null
+        val synced = data[2].toInt() != 0
+        val time = ((data[3].toLong() and 0xFF) or
+                    ((data[4].toLong() and 0xFF) shl 8) or
+                    ((data[5].toLong() and 0xFF) shl 16) or
+                    ((data[6].toLong() and 0xFF) shl 24))
+        val period = ((data[7].toLong() and 0xFF) or
+                      ((data[8].toLong() and 0xFF) shl 8) or
+                      ((data[9].toLong() and 0xFF) shl 16) or
+                      ((data[10].toLong() and 0xFF) shl 24))
         return YuiTagProtocol.FindMyStatus(synced, time, period)
-    }
-
-    /** 解密并校验 GATT 响应帧 */
-    fun decryptFrame(encrypted: ByteArray, aesKey: ByteArray): ByteArray? {
-        val plaintext = aesCtrDecrypt(aesKey, encrypted)
-        val expectedCrc = crc8(plaintext, 0, plaintext.size - 1)
-        return if (expectedCrc == plaintext.last()) plaintext else {
-            FileLog.w(TAG, "CRC 校验失败! 期望=0x${expectedCrc.toHex()} 实际=0x${plaintext.last().toHex()}")
-            null
-        }
     }
 
     // --- 哈希与椭圆曲线计算 ---

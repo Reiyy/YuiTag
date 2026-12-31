@@ -36,6 +36,9 @@ static enum mgmt_cb_return smp_cmd_recv_callback(uint32_t event, enum mgmt_cb_re
         *rc = 2; /* MGMT_ERR_EACCESS (Access denied) */
         return MGMT_CB_ERROR_RC;
     }
+    if (g_dev) {
+        g_dev->lastHeartbeatMs = platform_millis();
+    }
     return MGMT_CB_OK;
 }
 

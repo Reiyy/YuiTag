@@ -14,8 +14,8 @@ android {
         applicationId = "com.reiyy.yuitag"
         minSdk = 31
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.0-beta.2"
+        versionCode = 6
+        versionName = "1.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

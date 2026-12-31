@@ -89,6 +89,7 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
     private var scanJob: Job? = null
     private var rssiJob: Job? = null
     private var targetUid: String? = null
+    @Volatile
     private var findSession: FindSession? = null
     private var isReusedSession: Boolean = false      // 标记是否复用了 MapMainVM 的会话
     private var findDisconnectListener: (() -> Unit)? = null
@@ -106,6 +107,7 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
     private var lastVibrateLevel: Int = -1
 
     // 扫描 RSSI 追踪（GATT 连接后保持扫描）
+    @Volatile
     private var foundDeviceAddress: String? = null
     // 双源 RSSI 合并：广播与 GATT 谁新用谁
     private var lastScanRssiAtMs: Long = 0L     // 最近一次广播 RSSI 时间
@@ -193,19 +195,38 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun resetRssiFilterState() {
+        synchronized(rssiLock) {
+            filteredRssi = Float.NaN
+            rssiMedianWindow.clear()
+            lastDistanceLevel = -1
+            lastVibrateLevel = -1
+            lastScanRssiAtMs = 0L
+            lastGattRssiAtMs = 0L
+            lastAppliedRssiAtMs = 0L
+            trendWindow.clear()
+            stableSinceMs = 0L
+            lastDirectionText = ""
+        }
+    }
+
+    private fun startScanCollection() {
+        if (!scanner.isBluetoothEnabled) return
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
+            scanner.scanResults()
+                .catch {
+                    if (findSession?.isDisconnected != false) {
+                        _uiState.update { it.copy(statusText = "扫描出错", searchState = FindSearchState.SCANNING) }
+                    }
+                }
+                .collect { result -> processFindResult(result) }
+        }
+    }
+
     private fun startSearch() {
-        // 重置滤波器状态
-        filteredRssi = Float.NaN
-        rssiMedianWindow.clear()
-        lastDistanceLevel = -1
-        lastVibrateLevel = -1
+        resetRssiFilterState()
         foundDeviceAddress = null
-        lastScanRssiAtMs = 0L
-        lastGattRssiAtMs = 0L
-        lastAppliedRssiAtMs = 0L
-        trendWindow.clear()
-        stableSinceMs = 0L
-        lastDirectionText = ""
 
         if (!scanner.isBluetoothEnabled) {
             _uiState.update { it.copy(statusText = "蓝牙未开启", searchState = FindSearchState.SCANNING) }
@@ -220,14 +241,7 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
         ) }
         dispatchLiveNotification()
 
-        scanJob?.cancel()
-        scanJob = viewModelScope.launch {
-            scanner.scanResults()
-                .catch { e ->
-                    _uiState.update { it.copy(statusText = "扫描出错", searchState = FindSearchState.SCANNING) }
-                }
-                .collect { result -> processFindResult(result) }
-        }
+        startScanCollection()
     }
 
     private fun processFindResult(result: ScanResult) {
@@ -235,11 +249,20 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
         val record = result.scanRecord ?: return
 
         val adData = YuiTagProtocol.parseManufacturerData(record)
-        val foundUid = adData?.shortUid
+        val foundUid = adData?.uid
             ?: result.device.name?.let { YuiTagProtocol.extractShortUidFromName(it) }
             ?: return
 
         if (!YuiTagProtocol.uidMatches(foundUid, uid)) return
+
+        val activeSession = findSession
+        if (activeSession != null && !activeSession.isDisconnected) {
+            foundDeviceAddress = result.device.address
+            repository.saveBluetoothDevice(uid, result.device)
+            lastScanRssiAtMs = System.currentTimeMillis()
+            updateRssi(result.rssi, lastScanRssiAtMs)
+            return
+        }
 
         // 已经追踪到设备：提取扫描 RSSI（保持扫描）
         if (foundDeviceAddress == result.device.address) {
@@ -260,16 +283,16 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
         connectAndStartTracking()
     }
 
-    /** 尝试复用已有活跃 GATT 会话（如主页建立）：跳过扫描直接进入追踪。
-     *  与新建路径对齐补发查找模式与心跳；会话已处于断开中则不复用。 */
+    /** 尝试复用已有活跃 GATT 会话（如主页建立）：保留蓝牙扫描供测距并补发查找指令。 */
     private fun tryReuseExistingSession(): Boolean {
         val uid = targetUid ?: return false
         val existing = repository.getActiveFindSession(uid) ?: return false
         if (existing.isDisconnected) return false
 
+        resetRssiFilterState()
         findSession = existing
         isReusedSession = true
-        // 标记查找页持有该会话：主页后台断开需让位
+        foundDeviceAddress = existing.gatt.device?.address
         repository.bleConnectionManager.setFindPageActive(uid, true)
         registerSessionCallbacks(existing)
         FileLog.d(TAG, "复用已有 GATT 会话: uid=$uid")
@@ -279,9 +302,10 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
             rippleState = RippleState.FOUND
         ) }
         dispatchLiveNotification()
-        existing.sendFindMode(true)
+        viewModelScope.launch { existing.sendFindModeAwait(true) }
         // 复用会话可能已接近固件心跳超时，立即补发首包心跳再进入周期循环
         existing.startHeartbeat(viewModelScope, immediateFirst = true)
+        startScanCollection()
         startGattRssiPolling(existing)
         return true
     }
@@ -291,13 +315,11 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
         val bleDevice = repository.getBluetoothDevice(uid) ?: return
         val device = repository.getDevice(uid)
 
-        // Check if a GATT session already exists (established by MapMainViewModel)
         if (tryReuseExistingSession()) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(searchState = FindSearchState.CONNECTING) }
 
-            // 通过统一连接管理器建立连接（单连接约束）
             val result = repository.bleConnectionManager.connectForFind(
                 uid = uid,
                 device = bleDevice,
@@ -315,18 +337,14 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
                     searchState = FindSearchState.CHECKING
                 ) }
 
-                // 发送查找指令：触发 tag 广播加速
-                session.sendFindMode(true)
+                session.sendFindModeAwait(true)
                 FileLog.i(TAG, "已发送查找模式开启指令 (0x4F,0x01)")
 
-                // 启动心跳 (每20秒)
                 session.startHeartbeat(viewModelScope)
 
-                // 启动 GATT RSSI 轮询（双源合并）
                 startGattRssiPolling(session)
 
-                // CHECKING 阶段短暂等待后进入 TRACKING
-                // （Tag 的初始响铃状态在断开时已自动关闭，此处 ringActive=false）
+                // Tag 断开时已自动关闭响铃，重置 ringActive
                 _uiState.update { it.copy(
                     searchState = FindSearchState.TRACKING,
                     rippleState = RippleState.FOUND,
@@ -342,7 +360,6 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
                     rippleState = RippleState.SEARCHING
                 ) }
                 dispatchLiveNotification()
-                // 重新开始搜索
                 startSearch()
             }
         }
@@ -350,31 +367,32 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 注册会话回调：指令通知、GATT RSSI、断线监听 */
     private fun registerSessionCallbacks(session: FindSession) {
-        // 处理指令通道通知（响铃/查找模式等命令的响应状态）
         session.onCommandNotify = { status ->
             FileLog.d(TAG, "指令通知: status=0x${status.toString(16)}")
         }
 
-        // 设置 GATT RSSI 回调（双源合并：与广播 RSSI 优先使用最新样本）
+        // 双源合并：与广播 RSSI 优先使用最新样本
         session.onRssiRead = { rssi ->
             lastGattRssiAtMs = System.currentTimeMillis()
             updateRssi(rssi, lastGattRssiAtMs)
         }
 
-        // 注册断线回调
-        val disconnectListener = {
-            findSession = null
-            rssiJob?.cancel()
-            gattRssiFallback?.cancel()
-            _uiState.update { it.copy(
-                statusText = "设备已断开",
-                searchState = FindSearchState.SCANNING,
-                rippleState = RippleState.SEARCHING,
-                ringActive = false,
-                trendText = ""
-            ) }
-            // 重新开始扫描
-            startSearch()
+        val disconnectListener: () -> Unit = {
+            viewModelScope.launch {
+                if (findSession !== session || targetUid == null || _shouldExit.value) return@launch
+                findSession = null
+                rssiJob?.cancel()
+                gattRssiFallback?.cancel()
+                _uiState.update { it.copy(
+                    statusText = "设备已断开",
+                    searchState = FindSearchState.SCANNING,
+                    rippleState = RippleState.SEARCHING,
+                    ringActive = false,
+                    trendText = ""
+                ) }
+                dispatchLiveNotification()
+                startSearch()
+            }
         }
         session.addDisconnectListener(disconnectListener)
         findDisconnectListener = disconnectListener
@@ -412,9 +430,9 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
             if (rssiMedianWindow.size > 3) rssiMedianWindow.removeFirst()
             // 冷启动：窗口未满时用原始值直接 EMA，不等窗口填满
             val effectiveRssi = if (rssiMedianWindow.size >= 3) {
-                rssiMedianWindow.sorted()[1]  // 3 个排序取中值
+                rssiMedianWindow.sorted()[1]
             } else {
-                rssi  // 窗口未满，直接用原始值
+                rssi
             }
 
             // Level 2: EMA 平滑（自适应 α：大幅跳变时加速跟踪）
@@ -437,7 +455,7 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
             }
             val hysteresis = 1
             val finalLevel = when {
-                lastDistanceLevel < 0 -> rawLevel  // 首次直接采用
+                lastDistanceLevel < 0 -> rawLevel
                 rawLevel > lastDistanceLevel && smoothRssi > getThresholdForLevel(rawLevel) + hysteresis -> rawLevel
                 rawLevel < lastDistanceLevel && smoothRssi < getThresholdForLevel(lastDistanceLevel) - hysteresis -> rawLevel
                 else -> lastDistanceLevel
@@ -536,29 +554,25 @@ class FindViewModel(application: Application) : AndroidViewModel(application) {
     fun sendRing() {
         val session = findSession
         if (session != null) {
-            // 切换 GATT 会话上的响铃状态
-            val currentRing = _uiState.value.ringActive
-            if (currentRing) {
-                session.sendRing(false)
-                _uiState.update { it.copy(ringActive = false) }
-            } else {
-                session.sendRing(true)
-                _uiState.update { it.copy(ringActive = true) }
-            }
+            // 经串行队列发送响铃状态切换
+            val nextRing = !_uiState.value.ringActive
+            _uiState.update { it.copy(ringActive = nextRing) }
             dispatchLiveNotification(forceImmediate = true)
+            viewModelScope.launch {
+                session.sendRingAwait(nextRing, 2500L)
+            }
         } else {
-            // 回退：经由统一会话发送响铃（fire-and-forget，与已连接路径行为一致）
+            // 回退：经由统一会话发送响铃
             val uid = targetUid ?: return
             val bleDevice = repository.getBluetoothDevice(uid) ?: return
             val device = repository.getDevice(uid)
 
             viewModelScope.launch {
                 _uiState.update { it.copy(ringBusy = true) }
-                val result = repository.bleConnectionManager.withSession(uid, bleDevice, device?.aesKey) { session ->
-                    session.sendRing(true)
-                    Unit
+                val result = repository.bleConnectionManager.withSession(uid, bleDevice, device?.aesKey) { s ->
+                    s.sendRingAwait(true, 2500L)
                 }
-                _uiState.update { it.copy(ringBusy = false, ringActive = result.isSuccess) }
+                _uiState.update { it.copy(ringBusy = false, ringActive = result.getOrNull() == true) }
                 dispatchLiveNotification(forceImmediate = true)
             }
         }

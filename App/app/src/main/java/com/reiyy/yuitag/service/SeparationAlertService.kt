@@ -132,7 +132,8 @@ class SeparationAlertService : Service() {
 
             CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    val monitored = db.deviceDao().getMonitoredDevices()
+                    // [临时迁移工具 - 后续版本可整体移除] 跳过尚未升级为 12 位完整 UID 的旧记录，防止转换前误报遗落
+                    val monitored = db.deviceDao().getMonitoredDevices().filter { it.uid.length == 12 }
                     val shouldRun = prefs.isMasterEnabled() && monitored.isNotEmpty()
                     val intent = Intent(appContext, SeparationAlertService::class.java)
                     if (shouldRun) {
@@ -431,7 +432,7 @@ class SeparationAlertService : Service() {
         }
 
         currentScanMode = mode
-        val filters = listOf(YuiTagProtocol.createScanFilter())
+        val filters = YuiTagProtocol.createScanFilters()
         val settings = ScanSettings.Builder()
             .setScanMode(mode)
             .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
@@ -523,13 +524,14 @@ class SeparationAlertService : Service() {
 
         val record = result.scanRecord ?: return
         val parsed = YuiTagProtocol.parseManufacturerData(record)
-        val shortUid = parsed?.shortUid?.uppercase()
-            ?: result.device.name?.let { YuiTagProtocol.extractShortUidFromName(it) }?.uppercase()
-            ?: return
+        val targetUid = parsed?.uid?.uppercase() ?: run {
+            val shortUid = result.device.name?.let { YuiTagProtocol.extractShortUidFromName(it) } ?: return
+            monitoredTags.keys.singleOrNull { YuiTagProtocol.uidMatches(shortUid, it) } ?: return
+        }
 
-        repository.saveBluetoothDevice(shortUid, result.device)
+        repository.saveBluetoothDevice(targetUid, result.device)
 
-        val state = monitoredTags[shortUid] ?: return
+        val state = monitoredTags[targetUid] ?: return
         state.lastSeenMs = now
 
         val rssi = result.rssi
@@ -563,14 +565,16 @@ class SeparationAlertService : Service() {
     // --- 设备列表同步 ---
 
     private fun updateMonitoredDevices(devices: List<YuiTagDevice>) {
-        if (!preferences.isMasterEnabled() || devices.isEmpty()) {
+        // [临时迁移工具 - 后续版本可整体移除] 跳过尚未升级为 12 位完整 UID 的旧记录，防止转换前误报遗落
+        val validDevices = devices.filter { it.uid.length == 12 }
+        if (!preferences.isMasterEnabled() || validDevices.isEmpty()) {
             FileLog.i(TAG, "监控设备为空或总开关已关闭，停止服务")
             cancelWakeAlarm()
             stopSelf()
             return
         }
 
-        val activeUids = devices.map { it.uid.uppercase() }.toSet()
+        val activeUids = validDevices.map { it.uid.uppercase() }.toSet()
         val iter = monitoredTags.iterator()
         while (iter.hasNext()) {
             val entry = iter.next()
@@ -581,7 +585,7 @@ class SeparationAlertService : Service() {
         }
 
         val now = SystemClock.elapsedRealtime()
-        for (dev in devices) {
+        for (dev in validDevices) {
             val upperUid = dev.uid.uppercase()
             val displayName = dev.customName.ifEmpty { dev.name }
             val advInterval = dev.advIntervalNormal?.toLong() ?: DEFAULT_ADV_INTERVAL_MS
@@ -805,17 +809,23 @@ class SeparationAlertService : Service() {
                 return true
             }
 
+            val boundDevice = repository.getDevice(uid)
+            val knownMac = boundDevice?.macAddress
             val connectedDevices = bm.getConnectedDevices(BluetoothProfile.GATT)
             for (dev in connectedDevices) {
-                val boundDevice = repository.getDevice(uid)
-                val knownMac = boundDevice?.macAddress
-                if (!knownMac.isNullOrEmpty() && dev.address.equals(knownMac, ignoreCase = true)) {
-                    return true
+                if (!knownMac.isNullOrEmpty()) {
+                    if (dev.address.equals(knownMac, ignoreCase = true)) {
+                        return true
+                    }
+                    continue
                 }
                 val devName = dev.name
                 if (devName != null) {
                     val shortUid = YuiTagProtocol.extractShortUidFromName(devName)
-                    if (shortUid != null && YuiTagProtocol.uidMatches(shortUid, uid)) {
+                    if (shortUid != null &&
+                        YuiTagProtocol.uidMatches(shortUid, uid) &&
+                        monitoredTags.keys.count { YuiTagProtocol.uidMatches(shortUid, it) } == 1
+                    ) {
                         return true
                     }
                 }

@@ -7,19 +7,44 @@ import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+
+/** Android 13 (API 33) 起 deprecated writeCharacteristic(ch) 的统一兼容封装（返回 Boolean） */
+@SuppressLint("MissingPermission")
+internal fun BluetoothGatt.writeCharacteristicCompat(
+    ch: BluetoothGattCharacteristic,
+    data: ByteArray,
+    writeType: Int
+): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        writeCharacteristic(ch, data, writeType) == BluetoothStatusCodes.SUCCESS
+    } else {
+        @Suppress("DEPRECATION")
+        run {
+            ch.writeType = writeType
+            ch.value = data
+            writeCharacteristic(ch)
+        }
+    }
+}
 
 /** 绑定流程结果：AES 密钥 + 设备信息 + FindMy 初始化是否成功 */
 data class BindResult(
@@ -38,50 +63,83 @@ class BleGattClient {
         private const val BIND_TIMEOUT_MS = 60000L
     }
 
-    /**
-     * 一次性事件等待器：仅当 await() 正在等待时 signal() 才生效，用于按序等待 GATT 回调。
-     *
-     * 注意：signal() 丢弃"无人等待时到达"的事件。调用方必须保证 await() 在事件回调之前置位
-     * active —— 本类仅被 bindDevice 使用，而 bindDevice 只从 Main.immediate 调度上下文调用，
-     * launch 会同步执行到首个挂起点（await），因此 BLE 回调线程不可能早于 active=true 触发。
-     * 若未来改从其他调度器调用，需重构此机制。
-     */
-    private class OneShot<T>(private val timeoutMs: Long = BleGattClient.TIMEOUT_MS) {
+    /** 一次性事件等待器：线程安全，支持提前到达事件的 FIFO 队列缓冲及条件过滤（awaitMatching）。 */
+    internal class OneShot<T>(private val defaultTimeoutMs: Long = BleGattClient.TIMEOUT_MS) {
+        private val lock = Any()
         private var deferred = CompletableDeferred<T>()
         private var active = false
-        private var buffered: T? = null
+        private val queue = ArrayDeque<T>()
 
-        suspend fun await(): T? {
-            active = true
-            buffered?.let {
-                buffered = null
-                active = false
-                return it
+        suspend fun await(timeoutMs: Long = defaultTimeoutMs): T? {
+            return awaitMatching(timeoutMs, null)
+        }
+
+        suspend fun awaitMatching(
+            timeoutMs: Long = defaultTimeoutMs,
+            predicate: ((T) -> Boolean)? = null
+        ): T? {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            try {
+                while (true) {
+                    var currentDeferred: CompletableDeferred<T>
+                    synchronized(lock) {
+                        active = true
+                        while (queue.isNotEmpty()) {
+                            val b = queue.removeFirst()
+                            if (predicate == null || predicate(b)) {
+                                return b
+                            }
+                        }
+                        if (deferred.isCompleted) {
+                            deferred = CompletableDeferred()
+                        }
+                        currentDeferred = deferred
+                    }
+
+                    val remaining = deadline - System.currentTimeMillis()
+                    if (remaining <= 0) return null
+
+                    val item = try {
+                        withTimeout(remaining) { currentDeferred.await() }
+                    } catch (_: TimeoutCancellationException) {
+                        return null
+                    }
+
+                    synchronized(lock) {
+                        if (deferred === currentDeferred) {
+                            deferred = CompletableDeferred()
+                        }
+                    }
+
+                    if (predicate == null || predicate(item)) {
+                        return item
+                    }
+                }
+            } finally {
+                synchronized(lock) {
+                    active = false
+                    deferred = CompletableDeferred()
+                }
             }
-            val result = try {
-                withTimeout(timeoutMs) { deferred.await() }
-            } catch (_: TimeoutCancellationException) {
-                null
-            }
-            active = false
-            deferred = CompletableDeferred()
-            return result
         }
 
         fun signal(value: T) {
-            if (active && !deferred.isCompleted) {
-                deferred.complete(value)
-            } else {
-                buffered = value
+            synchronized(lock) {
+                if (active && !deferred.isCompleted) {
+                    deferred.complete(value)
+                } else {
+                    queue.addLast(value)
+                }
             }
         }
     }
 
-    // --- 设备绑定流程：ECDH 密钥协商 → 验证 → 绑定完成 ---
+    // --- 设备绑定流程 ---
 
     @SuppressLint("MissingPermission")
     suspend fun bindDevice(
         device: BluetoothDevice,
+        isSparksHint: Boolean? = null,
         onProgress: ((String) -> Unit)? = null
     ): Result<BindResult> {
         FileLog.d("GATT", "══════ 开始绑定 ${device.address} ══════")
@@ -95,18 +153,12 @@ class BleGattClient {
                 var appKeyPair: CryptoUtils.EcdhKeyPair? = null
                 var aesKey: ByteArray? = null
                 var disInfo = YuiTagProtocol.DeviceDisInfo("", "", "", "", "", "")
-
-                // 服务发现时序保护：MTU 协商后立即发现服务在部分 Android 设备上会返回空或旧缓存表。
-                // 首次发现略微延后；若核心服务缺失，再通过 refresh() 清空 GATT 缓存重试。
-                val mainHandler = Handler(Looper.getMainLooper())
-                var discoveryRetried = false
-                fun rediscoverServices(g: BluetoothGatt, useRefresh: Boolean) {
-                    mainHandler.postDelayed({
-                        if (useRefresh) {
-                            try { g.javaClass.getMethod("refresh")?.invoke(g) } catch (_: Exception) {}
-                        }
-                        g.discoverServices()
-                    }, if (useRefresh) 500L else 400L)
+                var negotiatedMtu = 23
+                var bindSeqCounter = 1
+                fun nextBindSeq(): Byte {
+                    val s = bindSeqCounter and 0xFF
+                    bindSeqCounter = if (s == 255) 1 else s + 1
+                    return s.toByte()
                 }
 
                 fun report(msg: String) {
@@ -119,10 +171,22 @@ class BleGattClient {
                 val cmdUuid = UUID.fromString(YuiTagProtocol.CMD_CHAR_UUID)
                 val paramUuid = UUID.fromString(YuiTagProtocol.PARAM_CHAR_UUID)
 
+                val mainHandler = Handler(Looper.getMainLooper())
+                val closed = AtomicBoolean(false)
+                val disconnectedEvt = CompletableDeferred<Unit>()
+
+                fun closeGattOnce(g: BluetoothGatt?) {
+                    if (g != null && closed.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacksAndMessages(null)
+                        try { g.close() } catch (_: Exception) {}
+                    }
+                }
+
                 fun fail(reason: String) {
                     FileLog.e("GATT", "绑定失败: $reason")
                     if (!result.isCompleted) result.complete(Result.failure(Exception(reason)))
-                    try { gatt?.disconnect(); gatt?.close() } catch (_: Exception) {}
+                    try { gatt?.disconnect() } catch (_: Exception) {}
+                    mainHandler.postDelayed({ closeGattOnce(gatt) }, 1500L)
                 }
 
                 /** 绑定成功（FindMy 步骤失败不阻断绑定，findMyOk=false 由 UI 提供重试） */
@@ -137,7 +201,7 @@ class BleGattClient {
                     try { gatt?.disconnect() } catch (_: Exception) {}
                 }
 
-                // 一次性事件等待器（绑定流程各步骤串行，事件必然按序到达）
+                // BLE 回调事件等待器
                 val connectedEvt = OneShot<Int>()
                 val mtuEvt = OneShot<Int>()
                 val servicesEvt = OneShot<Int>()
@@ -146,29 +210,54 @@ class BleGattClient {
                 val tagPubkeyEvt = OneShot<ByteArray>()
                 val cmdCccdEvt = OneShot<Int>()
                 val paramCccdEvt = OneShot<Int>()
-                val cmdNotifyEvt = OneShot<ByteArray>(timeoutMs = 6000L)
-                val paramNotifyEvt = OneShot<ByteArray>(timeoutMs = 6000L)
-                val paramWriteEvt = OneShot<Int>(timeoutMs = 6000L)
+                val cmdWriteEvt = OneShot<Int>(defaultTimeoutMs = 6000L)
+                val cmdNotifyEvt = OneShot<ByteArray>(defaultTimeoutMs = 6000L)
+                val paramNotifyEvt = OneShot<ByteArray>(defaultTimeoutMs = 6000L)
+                val paramWriteEvt = OneShot<Int>(defaultTimeoutMs = 6000L)
                 val readEvt = OneShot<Triple<UUID, ByteArray, Int>>()
+
+                // 服务发现时序保护：首次发现立即执行；若核心服务缺失，再通过 refresh() 清空 GATT 缓存延后重试。
+                var discoveryRetried = false
+                fun rediscoverServices(g: BluetoothGatt, useRefresh: Boolean) {
+                    if (!useRefresh) {
+                        if (!g.discoverServices()) {
+                            servicesEvt.signal(BluetoothGatt.GATT_FAILURE)
+                        }
+                        return
+                    }
+                    mainHandler.postDelayed({
+                        try { g.javaClass.getMethod("refresh")?.invoke(g) } catch (_: Exception) {}
+                        if (!g.discoverServices()) {
+                            servicesEvt.signal(BluetoothGatt.GATT_FAILURE)
+                        }
+                    }, 500L)
+                }
 
                 val callback = object : BluetoothGattCallback() {
                     override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
                         FileLog.d(TAG, "连接状态变化: status=$status newState=$newState (2=CONNECTED, 0=DISCONNECTED)")
                         if (status != BluetoothGatt.GATT_SUCCESS) {
                             FileLog.e(TAG, "GATT 连接错误: status=$status")
-                            g.close()
+                            disconnectedEvt.complete(Unit)
+                            closeGattOnce(g)
                             if (!result.isCompleted) result.complete(Result.failure(Exception("GATT error: status=$status")))
                             return
                         }
                         when (newState) {
                             BluetoothProfile.STATE_CONNECTED -> {
                                 connectedEvt.signal(newState)
+                                try { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Exception) {}
                                 FileLog.i(TAG, "✓ GATT 已连接，协商 MTU (请求512)...")
-                                g.requestMtu(512)
+                                if (!g.requestMtu(512)) {
+                                    FileLog.w(TAG, "requestMtu(512) 返回 false，直接发现服务")
+                                    mtuEvt.signal(BluetoothGatt.GATT_SUCCESS)
+                                    rediscoverServices(g, useRefresh = false)
+                                }
                             }
                             BluetoothProfile.STATE_DISCONNECTED -> {
                                 FileLog.i(TAG, "GATT 断开")
-                                g.close()
+                                disconnectedEvt.complete(Unit)
+                                closeGattOnce(g)
                                 if (!result.isCompleted && aesKey == null)
                                     result.complete(Result.failure(Exception("Device disconnected during bind")))
                             }
@@ -177,15 +266,17 @@ class BleGattClient {
 
                     override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
                         FileLog.i(TAG, "MTU 协商完成: mtu=$mtu status=$status")
+                        if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) negotiatedMtu = mtu
                         mtuEvt.signal(status)
-                        // 延后触发服务发现，避免 Android 协议栈返回旧缓存表
                         rediscoverServices(g, useRefresh = false)
                     }
 
                     override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
                         FileLog.d(TAG, "服务发现完成: status=$status")
-                        servicesEvt.signal(status)
-                        if (status != BluetoothGatt.GATT_SUCCESS) return
+                        if (status != BluetoothGatt.GATT_SUCCESS) {
+                            servicesEvt.signal(status)
+                            return
+                        }
                         g.services.forEach { svc ->
                             FileLog.d(TAG, "  服务: ${svc.uuid.toString().takeLast(8)}")
                             svc.characteristics.forEach { ch ->
@@ -204,8 +295,10 @@ class BleGattClient {
                                 rediscoverServices(g, useRefresh = true)
                                 return
                             }
+                            servicesEvt.signal(BluetoothGatt.GATT_FAILURE)
                             fail("Pairing characteristics not found"); return
                         }
+                        servicesEvt.signal(BluetoothGatt.GATT_SUCCESS)
                         FileLog.i(TAG, ">>> Step 1: 启用绑定通道通知 >>>")
                         g.setCharacteristicNotification(keyExChar, true)
                         val cccd = keyExChar!!.getDescriptor(YuiTagProtocol.CCCD_UUID)
@@ -213,7 +306,9 @@ class BleGattClient {
                         if (cccd != null) {
                             FileLog.d(TAG, "找到 Bind CCCD，写入使能...")
                             cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                            g.writeDescriptor(cccd)
+                            if (!g.writeDescriptor(cccd)) {
+                                keyExCccdEvt.signal(BluetoothGatt.GATT_FAILURE)
+                            }
                         } else {
                             FileLog.w(TAG, "未找到 Bind CCCD，直接写入公钥")
                             keyExCccdEvt.signal(BluetoothGatt.GATT_SUCCESS)
@@ -233,6 +328,7 @@ class BleGattClient {
                     ) {
                         when (ch.uuid) {
                             bindUuid -> pubkeyWriteEvt.signal(status)
+                            cmdUuid -> cmdWriteEvt.signal(status)
                             paramUuid -> paramWriteEvt.signal(status)
                         }
                     }
@@ -299,31 +395,27 @@ class BleGattClient {
                         return@withTimeout failure
                     }
 
-                val isSparks = YuiTagProtocol.isSparksDevice(device.name)
+                val isSparks = isSparksHint ?: YuiTagProtocol.isSparksDevice(device.name)
 
                 // 在 launch 中执行顺序逻辑（享受协程上下文，可调用 suspend 函数）
                 launch { try {
-                    // 1. 等待连接
                     report("正在连接设备...")
                     if (connectedEvt.await() == null) { fail("连接超时"); return@launch }
 
-                    // 2. 等待 MTU
                     mtuEvt.await()
 
-                    // 3. 服务发现
                     val svcStatus = servicesEvt.await()
                     if (svcStatus == null || svcStatus != BluetoothGatt.GATT_SUCCESS) {
                         fail("Service discovery failed: $svcStatus"); return@launch
                     }
 
-                    // 4. 启用绑定通道通知
                     val keyExCccd = keyExCccdEvt.await()
                     if (keyExCccd == null || keyExCccd != BluetoothGatt.GATT_SUCCESS) {
                         fail("Bind CCCD write failed: $keyExCccd"); return@launch
                     }
 
                     if (isSparks) {
-                        // ── Sparks 低配版绑定: 写入 0x01 请求 AES 密钥 ──
+                        // Sparks 绑定：写入 0x01 请求 AES 密钥
                         report("正在请求密钥...")
                         FileLog.i(TAG, ">>> Step 2 (Sparks): 写入 0x01 请求 AES 密钥 >>>")
                         keyExChar!!.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
@@ -345,14 +437,12 @@ class BleGattClient {
                         FileLog.hex("GATT", "Sparks AES密钥", aesKey)
                         FileLog.i(TAG, "══════ Sparks 密钥接收成功! ══════")
                     } else {
-                        // 5. 写入 App 公钥（写入失败立即终止，避免空等超时）
                         writeAppPubkey()
                         val pubStatus = pubkeyWriteEvt.await()
                         if (pubStatus == null || pubStatus != BluetoothGatt.GATT_SUCCESS) {
                             fail("App public key write failed: status=$pubStatus"); return@launch
                         }
 
-                        // 6. 等待 Tag 公钥并派生密钥（ECDH 计算切到后台线程）
                         report("正在派生密钥...")
                         val tagPub = tagPubkeyEvt.await()
                         if (tagPub == null || tagPub.size < 65) {
@@ -365,30 +455,84 @@ class BleGattClient {
                         aesKey = derived
                     }
 
-                    // 7. 启用 CMD 通知
                     FileLog.i(TAG, ">>> Step 4: 启用 CMD 通知 >>>")
                     gatt!!.setCharacteristicNotification(cmdChar, true)
                     val cmdCccd = cmdChar!!.getDescriptor(YuiTagProtocol.CCCD_UUID)
                         ?: cmdChar!!.descriptors.firstOrNull { it.uuid.toString().contains("2902", true) }
                     if (cmdCccd != null) {
                         cmdCccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        gatt!!.writeDescriptor(cmdCccd)
+                        if (!gatt!!.writeDescriptor(cmdCccd)) {
+                            fail("CMD CCCD write rejected"); return@launch
+                        }
                         val cmdCccdStatus = cmdCccdEvt.await()
                         if (cmdCccdStatus == null || cmdCccdStatus != BluetoothGatt.GATT_SUCCESS) {
                             fail("CMD CCCD write failed: $cmdCccdStatus"); return@launch
                         }
                     }
 
-                    // 8. 发送绑定验证
+                    // 7.5 请求连接级防重放挑战字 (ConnNonce)
+                    report("正在初始化安全会话...")
+                    FileLog.i(TAG, ">>> Step 4.5: 请求连接级挑战字 (CMD_GET_NONCE) >>>")
+                    var connNonce: ByteArray? = null
+                    for (attempt in 0..1) {
+                        cmdChar!!.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        cmdChar!!.value = CryptoUtils.buildGetNonceFrame()
+                        val nonceWriteJob = async { cmdWriteEvt.await() }
+                        val nonceNotifyJob = async {
+                            cmdNotifyEvt.awaitMatching { resp ->
+                                resp.size >= 2 && YuiTagProtocol.extractSeq(resp) == 0
+                            }
+                        }
+                        if (gatt!!.writeCharacteristic(cmdChar) == false) {
+                            nonceWriteJob.cancel()
+                            nonceNotifyJob.cancel()
+                            if (attempt == 0) {
+                                delay(50L)
+                                continue
+                            }
+                            fail("Nonce request write rejected")
+                            return@launch
+                        }
+                        val nonceWriteStatus = nonceWriteJob.await()
+                        val nonceResp = nonceNotifyJob.await()
+                        if (nonceWriteStatus == BluetoothGatt.GATT_SUCCESS && nonceResp != null) {
+                            connNonce = CryptoUtils.parseGetNonceResponse(nonceResp)
+                            if (connNonce != null) break
+                        }
+                        if (attempt == 0) delay(50L)
+                    }
+                    if (connNonce == null) {
+                        fail("安全会话握手失败 (ConnNonce)")
+                        return@launch
+                    }
+                    bindSeqCounter = 1
+
                     report("正在完成...")
-                    val verifyFrame = CryptoUtils.buildBindVerifyFrame(aesKey!!)
+                    val verifySeq = nextBindSeq()
+                    val verifyFrame = CryptoUtils.buildBindVerifyFrame(aesKey!!, verifySeq, connNonce)
                     cmdChar!!.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     cmdChar!!.value = verifyFrame
-                    if (gatt!!.writeCharacteristic(cmdChar) == false) { fail("Verify write rejected"); return@launch }
-                    val verifyResp = cmdNotifyEvt.await()
+                    val verifyWriteJob = async { cmdWriteEvt.await() }
+                    val verifyNotifyJob = async {
+                        cmdNotifyEvt.awaitMatching { resp ->
+                            resp.size >= 2 && YuiTagProtocol.extractSeq(resp) == (verifySeq.toInt() and 0xFF)
+                        }
+                    }
+                    if (gatt!!.writeCharacteristic(cmdChar) == false) {
+                        verifyWriteJob.cancel()
+                        verifyNotifyJob.cancel()
+                        fail("Verify write rejected")
+                        return@launch
+                    }
+                    val verifyWriteStatus = verifyWriteJob.await()
+                    val verifyResp = verifyNotifyJob.await()
+                    if (verifyWriteStatus == null || verifyWriteStatus != BluetoothGatt.GATT_SUCCESS) {
+                        fail("Verify write failed: $verifyWriteStatus")
+                        return@launch
+                    }
                     if (verifyResp == null) { fail("绑定验证超时"); return@launch }
                     val verifyStatus = YuiTagProtocol.extractStatus(verifyResp)
-                    if (verifyStatus != YuiTagProtocol.BIND_VERIFY_OK) {
+                    if (verifyStatus != YuiTagProtocol.STATUS_SUCCESS) {
                         fail("绑定验证失败: ${YuiTagProtocol.statusDescription(verifyStatus)}"); return@launch
                     }
                     FileLog.i(TAG, "══════ 绑定验证成功! ══════")
@@ -396,7 +540,6 @@ class BleGattClient {
                     FileLog.hex("GATT", "AES密钥", aesKey)
                     report("绑定成功")
 
-                    // 9. 读取设备信息 (DIS)
                     report("正在读取设备信息...")
                     val disValues = mutableMapOf<UUID, String>()
                     val disChars = mutableListOf<BluetoothGattCharacteristic>()
@@ -424,7 +567,6 @@ class BleGattClient {
                         coreVersion = disValues[YuiTagProtocol.SW_REV_UUID] ?: ""
                     )
 
-                    // 10. FindMy 配置
                     if (isSparks) {
                         report("正在生成FindMy密钥...")
                         FileLog.i(TAG, ">>> Step 10 (Sparks): 批量同步固定密钥池 >>>")
@@ -441,16 +583,28 @@ class BleGattClient {
                                 ?: paramC.descriptors.firstOrNull { it.uuid.toString().contains("2902", true) }
                             if (paramCccd != null) {
                                 paramCccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                                gatt!!.writeDescriptor(paramCccd)
-                                paramCccdEvt.await()
+                                if (!gatt!!.writeDescriptor(paramCccd)) {
+                                    FileLog.w("GATT", "Sparks PARAM CCCD write rejected")
+                                    finishBind(findMyOk = false, isSparks = true); return@launch
+                                }
+                                val paramCccdStatus = paramCccdEvt.await()
+                                if (paramCccdStatus == null || paramCccdStatus != BluetoothGatt.GATT_SUCCESS) {
+                                    FileLog.w("GATT", "Sparks PARAM CCCD write failed: $paramCccdStatus")
+                                    finishBind(findMyOk = false, isSparks = true); return@launch
+                                }
                             }
 
-                            // 辅助发送函数：同时挂起等待底层 ATT 写入完成（释放 mDeviceBusy）与固件应用层 Notify 确认
+                            // 发送 PARAM 并等待 ATT 写完成与匹配 Seq 的 Notify
                             suspend fun sendParamAwaitNotify(frame: ByteArray): Boolean {
+                                val expSeq = frame[0].toInt() and 0xFF
                                 paramC.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                                 paramC.value = frame
                                 val writeJob = async { paramWriteEvt.await() }
-                                val notifyJob = async { paramNotifyEvt.await() }
+                                val notifyJob = async {
+                                    paramNotifyEvt.awaitMatching { resp ->
+                                        resp.size >= 2 && YuiTagProtocol.extractSeq(resp) == expSeq
+                                    }
+                                }
                                 if (gatt!!.writeCharacteristic(paramC) == false) {
                                     writeJob.cancel()
                                     notifyJob.cancel()
@@ -460,34 +614,52 @@ class BleGattClient {
                                 val notifyData = notifyJob.await()
                                 return writeStatus == BluetoothGatt.GATT_SUCCESS &&
                                         notifyData != null &&
-                                        YuiTagProtocol.extractStatus(notifyData) == YuiTagProtocol.STATUS_SUCCESS
+                                        YuiTagProtocol.extractSeq(notifyData) == expSeq &&
+                                        YuiTagProtocol.isNotificationSuccess(notifyData)
                             }
 
-                            // 1. 发送 START 帧
+                            val maxAttPayload = minOf(
+                                negotiatedMtu - 3,
+                                YuiTagProtocol.V2_OVERHEAD_LEN + YuiTagProtocol.PARAM_DECRYPT_BUF_MAX_LEN
+                            ).coerceAtMost(200)
+                            if (maxAttPayload < 40) {
+                                FileLog.w("GATT", "Sparks KeysSync rejected: MTU 过小 (mtu=$negotiatedMtu, maxAttPayload=$maxAttPayload < 40)")
+                                finishBind(findMyOk = false, isSparks = true); return@launch
+                            }
+                            val keysPerBatch = ((maxAttPayload - 12) / 28).coerceIn(1, 4)
+
                             report("正在开始同步密钥...")
-                            val startFrame = CryptoUtils.buildKeysSyncStartFrame(fixedKeys.size, aesKey!!)
+                            val startFrame = CryptoUtils.buildKeysSyncStartFrame(fixedKeys.size, aesKey!!, nextBindSeq(), connNonce)
                             if (!sendParamAwaitNotify(startFrame)) {
                                 FileLog.w("GATT", "Sparks KeysSync START 失败")
                                 finishBind(findMyOk = false, isSparks = true); return@launch
                             }
 
-                            // 2. 发送各个 DATA 帧
                             var dataOk = true
-                            for ((idx, k) in fixedKeys.withIndex()) {
-                                report("正在同步密钥 (${idx + 1}/${fixedKeys.size})...")
-                                val dataFrame = CryptoUtils.buildKeysSyncDataFrame(idx, k.publicKeyX, aesKey!!)
+                            var idx = 0
+                            while (idx < fixedKeys.size) {
+                                val end = minOf(idx + keysPerBatch, fixedKeys.size)
+                                val batch = fixedKeys.subList(idx, end)
+                                report("正在同步密钥 ($end/${fixedKeys.size})...")
+                                val dataFrame = CryptoUtils.buildKeysSyncBatchDataFrame(
+                                    idx,
+                                    batch.map { it.publicKeyX },
+                                    aesKey!!,
+                                    nextBindSeq(),
+                                    connNonce
+                                )
                                 if (!sendParamAwaitNotify(dataFrame)) {
-                                    FileLog.w("GATT", "Sparks KeysSync DATA $idx 失败")
+                                    FileLog.w("GATT", "Sparks KeysSync DATA $idx..$end 失败")
                                     dataOk = false; break
                                 }
+                                idx = end
                             }
                             if (!dataOk) {
                                 finishBind(findMyOk = false, isSparks = true); return@launch
                             }
 
-                            // 3. 发送 FINISH 帧
                             report("正在校验并持久化密钥...")
-                            val finishFrame = CryptoUtils.buildKeysSyncFinishFrame(fixedKeys.size, aesKey!!)
+                            val finishFrame = CryptoUtils.buildKeysSyncFinishFrame(fixedKeys.size, aesKey!!, nextBindSeq(), connNonce)
                             if (!sendParamAwaitNotify(finishFrame)) {
                                 FileLog.w("GATT", "Sparks KeysSync FINISH 失败")
                                 finishBind(findMyOk = false, isSparks = true); return@launch
@@ -504,39 +676,73 @@ class BleGattClient {
                     report("正在配置FindMy...")
                     report("设备校时...")
                     val now = System.currentTimeMillis() / 1000
-                    val tsFrame = CryptoUtils.buildFindMyTimeSyncFrame(now, aesKey!!)
+                    val tsSeq = nextBindSeq()
+                    val tsFrame = CryptoUtils.buildFindMyTimeSyncFrame(now, aesKey!!, tsSeq, connNonce)
                     cmdChar!!.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     cmdChar!!.value = tsFrame
+                    val tsWriteJob = async { cmdWriteEvt.await() }
+                    val tsNotifyJob = async {
+                        cmdNotifyEvt.awaitMatching { resp ->
+                            resp.size >= 2 && YuiTagProtocol.extractSeq(resp) == (tsSeq.toInt() and 0xFF)
+                        }
+                    }
                     if (gatt!!.writeCharacteristic(cmdChar) == false) {
+                        tsWriteJob.cancel()
+                        tsNotifyJob.cancel()
                         FileLog.w("GATT", "FindMy 校时写入失败")
                         finishBind(findMyOk = false); return@launch
                     }
-                    val tsResp = cmdNotifyEvt.await()
-                    if (tsResp == null || YuiTagProtocol.extractStatus(tsResp) != YuiTagProtocol.STATUS_SUCCESS) {
-                        FileLog.w("GATT", "FindMy 校时未确认")
+                    val tsWriteStatus = tsWriteJob.await()
+                    val tsResp = tsNotifyJob.await()
+                    if (tsWriteStatus == null || tsWriteStatus != BluetoothGatt.GATT_SUCCESS ||
+                        tsResp == null ||
+                        YuiTagProtocol.extractSeq(tsResp) != (tsSeq.toInt() and 0xFF) ||
+                        !YuiTagProtocol.isNotificationSuccess(tsResp)
+                    ) {
+                        FileLog.w("GATT", "FindMy 校时未确认 (writeStatus=$tsWriteStatus)")
                         finishBind(findMyOk = false); return@launch
                     }
 
-                    // 11. 启用 FindMy（写 PARAM 特征，等待 PARAM 通知）
                     val paramC = paramChar ?: run { finishBind(findMyOk = false); return@launch }
                     gatt!!.setCharacteristicNotification(paramC, true)
                     val paramCccd = paramC.getDescriptor(YuiTagProtocol.CCCD_UUID)
                         ?: paramC.descriptors.firstOrNull { it.uuid.toString().contains("2902", true) }
                     if (paramCccd != null) {
                         paramCccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        gatt!!.writeDescriptor(paramCccd)
-                        paramCccdEvt.await()
+                        if (!gatt!!.writeDescriptor(paramCccd)) {
+                            FileLog.w("GATT", "PARAM CCCD 写入被拒绝")
+                            finishBind(findMyOk = false); return@launch
+                        }
+                        val paramCccdStatus = paramCccdEvt.await()
+                        if (paramCccdStatus == null || paramCccdStatus != BluetoothGatt.GATT_SUCCESS) {
+                            FileLog.w("GATT", "PARAM CCCD 写入失败: $paramCccdStatus")
+                            finishBind(findMyOk = false); return@launch
+                        }
                     }
-                    val enFrame = CryptoUtils.buildFindMyEnableFrame(true, aesKey!!)
+                    val enSeq = nextBindSeq()
+                    val enFrame = CryptoUtils.buildFindMyEnableFrame(true, aesKey!!, enSeq, connNonce)
                     paramC.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     paramC.value = enFrame
+                    val enWriteJob = async { paramWriteEvt.await() }
+                    val enNotifyJob = async {
+                        paramNotifyEvt.awaitMatching { resp ->
+                            resp.size >= 2 && YuiTagProtocol.extractSeq(resp) == (enSeq.toInt() and 0xFF)
+                        }
+                    }
                     if (gatt!!.writeCharacteristic(paramC) == false) {
+                        enWriteJob.cancel()
+                        enNotifyJob.cancel()
                         FileLog.w("GATT", "FindMy 启用写入失败")
                         finishBind(findMyOk = false); return@launch
                     }
-                    val enResp = paramNotifyEvt.await()
-                    if (enResp == null || YuiTagProtocol.extractStatus(enResp) != YuiTagProtocol.STATUS_SUCCESS) {
-                        FileLog.w("GATT", "FindMy 启用未确认")
+                    val enWriteStatus = enWriteJob.await()
+                    val enResp = enNotifyJob.await()
+                    if (enWriteStatus == null || enWriteStatus != BluetoothGatt.GATT_SUCCESS ||
+                        enResp == null ||
+                        YuiTagProtocol.extractSeq(enResp) != (enSeq.toInt() and 0xFF) ||
+                        !YuiTagProtocol.isNotificationSuccess(enResp)
+                    ) {
+                        FileLog.w("GATT", "FindMy 启用未确认 (writeStatus=$enWriteStatus)")
                         finishBind(findMyOk = false); return@launch
                     }
                     report("FindMy启动成功")
@@ -552,7 +758,16 @@ class BleGattClient {
                 try {
                     result.await()
                 } finally {
-                    try { gatt?.disconnect(); gatt?.close() } catch (_: Exception) {}
+                    withContext(NonCancellable) {
+                        val g = gatt
+                        if (g != null && !closed.get()) {
+                            try { g.disconnect() } catch (_: Exception) {}
+                            withTimeoutOrNull(1200L) { disconnectedEvt.await() }
+                            closeGattOnce(g)
+                        } else {
+                            mainHandler.removeCallbacksAndMessages(null)
+                        }
+                    }
                 }
             }
         } catch (e: TimeoutCancellationException) {
@@ -582,29 +797,46 @@ class BleGattClient {
                     var paramCccdDone = false
                     var rssiCallback: ((Int) -> Unit)? = null   // 转发 RSSI 回调至 FindSession
                     var createdSession: FindSession? = null     // 追踪已成功创建的会话实例
+                    var negotiatedMtu = 23
 
                     val svcUuid = UUID.fromString(YuiTagProtocol.CORE_SERVICE_UUID)
                     val cmdUuid = UUID.fromString(YuiTagProtocol.CMD_CHAR_UUID)
                     val paramUuid = UUID.fromString(YuiTagProtocol.PARAM_CHAR_UUID)
+                    val mainHandler = Handler(Looper.getMainLooper())
+                    val closed = AtomicBoolean(false)
+                    var discoveryRetried = false
 
-                    /** 启用特征通知，返回 true 表示已同步完成（无 CCCD），false 表示等待 onDescriptorWrite */
-                    fun enableNotify(g: BluetoothGatt, ch: BluetoothGattCharacteristic): Boolean {
+                    fun closeGattOnce(g: BluetoothGatt?) {
+                        if (g != null && closed.compareAndSet(false, true)) {
+                            mainHandler.removeCallbacksAndMessages(null)
+                            try { g.close() } catch (_: Exception) {}
+                        }
+                    }
+
+                    /** 启用特征通知：返回 true=无需CCCD，false=已发起写入等待onDescriptorWrite，null=写入被拒 */
+                    fun enableNotify(g: BluetoothGatt, ch: BluetoothGattCharacteristic): Boolean? {
                         g.setCharacteristicNotification(ch, true)
                         val cccd = ch.getDescriptor(YuiTagProtocol.CCCD_UUID)
                             ?: ch.descriptors.firstOrNull { it.uuid.toString().contains("2902", true) }
                         return if (cccd != null) {
                             cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                            g.writeDescriptor(cccd)
-                            false
+                            if (g.writeDescriptor(cccd)) false else null
                         } else {
                             true
                         }
                     }
 
+                    fun failConnect(g: BluetoothGatt, reason: String) {
+                        FileLog.w(TAG, "[Find] 建连失败: $reason")
+                        if (cont.isActive) cont.resume(Result.failure(Exception(reason)))
+                        try { g.disconnect() } catch (_: Exception) {}
+                        mainHandler.postDelayed({ closeGattOnce(g) }, 1500L)
+                    }
+
                     fun tryCreateSession(g: BluetoothGatt) {
                         if (!cmdCccdDone || !paramCccdDone) return
                         if (createdSession != null) return
-                        val session = FindSession(g, cmdChar, paramChar, aesKey)
+                        val session = FindSession(g, cmdChar, paramChar, aesKey, negotiatedMtu)
                         createdSession = session
                         rssiCallback = { rssi -> session.onRssiRead?.invoke(rssi) }
                         if (cont.isActive) cont.resume(Result.success(session))
@@ -614,7 +846,7 @@ class BleGattClient {
                         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
                             if (status != BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_DISCONNECTED) {
                                 FileLog.w(TAG, "[Find] GATT错误断开: status=0x${status.toString(16)} created=${createdSession != null}")
-                                g.close()
+                                closeGattOnce(g)
                                 if (cont.isActive) {
                                     cont.resume(Result.failure(Exception("GATT error: status=$status")))
                                 } else {
@@ -625,14 +857,17 @@ class BleGattClient {
                             }
                             when (newState) {
                                 BluetoothProfile.STATE_CONNECTED -> {
-                                    g.requestMtu(512)
-                                    // 请求高连接优先级，加快 RSSI 上报频率
+                                    // 请求高连接优先级，加快服务发现与 RSSI 上报频率
                                     try { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
                                     catch (_: Exception) {}
+                                    if (!g.requestMtu(512)) {
+                                        FileLog.w(TAG, "[Find] requestMtu(512) 返回 false，直接发现服务")
+                                        g.discoverServices()
+                                    }
                                 }
                                 BluetoothProfile.STATE_DISCONNECTED -> {
                                     FileLog.i(TAG, "[Find] GATT已断开: status=0x${status.toString(16)} created=${createdSession != null}")
-                                    g.close()
+                                    closeGattOnce(g)
                                     if (cont.isActive) {
                                         cont.resume(Result.failure(Exception("Device disconnected")))
                                     } else {
@@ -645,12 +880,13 @@ class BleGattClient {
 
                         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
                             FileLog.i(TAG, "[Find] MTU=$mtu")
+                            if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) negotiatedMtu = mtu
                             g.discoverServices()
                         }
 
                         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
                             if (status != BluetoothGatt.GATT_SUCCESS) {
-                                if (cont.isActive) cont.resume(Result.failure(Exception("Service discovery failed")))
+                                failConnect(g, "Service discovery failed (status=$status)")
                                 return
                             }
                             val svc = g.getService(svcUuid)
@@ -659,16 +895,38 @@ class BleGattClient {
                             FileLog.i(TAG, "[Find] CMD char: ${if (cmdChar != null) "✓" else "✗"} PARAM char: ${if (paramChar != null) "✓" else "✗"}")
 
                             if (cmdChar == null) {
-                                if (cont.isActive) cont.resume(Result.failure(Exception("CMD characteristic not found")))
+                                if (!discoveryRetried) {
+                                    discoveryRetried = true
+                                    FileLog.w(TAG, "[Find] 核心服务未命中，refresh 后重试服务发现...")
+                                    mainHandler.postDelayed({
+                                        if (closed.get() || !cont.isActive) return@postDelayed
+                                        try { g.javaClass.getMethod("refresh")?.invoke(g) } catch (_: Exception) {}
+                                        if (!g.discoverServices()) {
+                                            failConnect(g, "Service rediscovery failed")
+                                        }
+                                    }, 350L)
+                                    return
+                                }
+                                failConnect(g, "CMD characteristic not found")
                                 return
                             }
 
                             // 先启用 CMD 通知（Android BLE 栈同一时刻只允许一个待处理 GATT 操作，
                             // PARAM CCCD 写入在 CMD CCCD 完成后再串行发起）
-                            cmdCccdDone = enableNotify(g, cmdChar!!)
+                            val cmdEnable = enableNotify(g, cmdChar!!)
+                            if (cmdEnable == null) {
+                                failConnect(g, "CMD CCCD write rejected")
+                                return
+                            }
+                            cmdCccdDone = cmdEnable
                             // 若 CMD 特征无需写入 CCCD（同步启用完成），需立即串行启用 PARAM，避免等待回调导致死锁
                             paramCccdDone = if (cmdCccdDone && paramChar != null) {
-                                enableNotify(g, paramChar!!)
+                                val paramEnable = enableNotify(g, paramChar!!)
+                                if (paramEnable == null) {
+                                    failConnect(g, "PARAM CCCD write rejected")
+                                    return
+                                }
+                                paramEnable
                             } else {
                                 paramChar == null
                             }
@@ -676,12 +934,21 @@ class BleGattClient {
                         }
 
                         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+                            if (status != BluetoothGatt.GATT_SUCCESS) {
+                                failConnect(g, "CCCD write failed: char=${d.characteristic.uuid} status=$status")
+                                return
+                            }
                             when (d.characteristic.uuid) {
                                 cmdUuid -> {
                                     cmdCccdDone = true
                                     // CMD CCCD 写入完成 → 串行启用 PARAM 通知
                                     if (paramChar != null && !paramCccdDone) {
-                                        paramCccdDone = enableNotify(g, paramChar!!)
+                                        val paramEnable = enableNotify(g, paramChar!!)
+                                        if (paramEnable == null) {
+                                            failConnect(g, "PARAM CCCD write rejected")
+                                            return
+                                        }
+                                        paramCccdDone = paramEnable
                                     }
                                 }
                                 paramUuid -> paramCccdDone = true
@@ -717,7 +984,7 @@ class BleGattClient {
                             value: ByteArray, status: Int
                         ) {
                             // 转发读特征值响应至会话（复用连接读取 DIS/PARAM）
-                            createdSession?.handleRead(value, status)
+                            createdSession?.handleRead(ch.uuid, value, status)
                         }
 
                         @Suppress("DEPRECATION")
@@ -725,7 +992,7 @@ class BleGattClient {
                             g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int
                         ) {
                             val value = if (status == BluetoothGatt.GATT_SUCCESS) ch.value ?: byteArrayOf() else byteArrayOf()
-                            createdSession?.handleRead(value, status)
+                            createdSession?.handleRead(ch.uuid, value, status)
                         }
 
                         override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
@@ -742,7 +1009,8 @@ class BleGattClient {
                         }
 
                     cont.invokeOnCancellation {
-                        try { gatt?.disconnect(); gatt?.close() } catch (_: Exception) {}
+                        try { gatt?.disconnect() } catch (_: Exception) {}
+                        closeGattOnce(gatt)
                     }
                 }
             }
@@ -766,7 +1034,12 @@ class BleGattClient {
                     var cmdChar: BluetoothGattCharacteristic? = null
                     var otaControlChar: BluetoothGattCharacteristic? = null
                     var cmdCccdDone = false
+                    var nonceRequested = false
+                    var nonceWriteDone = false
+                    var receivedConnNonce: ByteArray? = null
+                    var nonceHandshaked = false
                     var authSent = false
+                    var expectedOtaSeq = 0
                     var mtuValue = 23
                     var createdSession: OtaSession? = null
 
@@ -774,29 +1047,63 @@ class BleGattClient {
                     val cmdUuid = UUID.fromString(YuiTagProtocol.CMD_CHAR_UUID)
                     val otaSvcUuid = UUID.fromString(YuiTagProtocol.OTA_SERVICE_UUID)
                     val otaControlUuid = UUID.fromString(YuiTagProtocol.OTA_CONTROL_CHAR_UUID)
+                    val mainHandler = Handler(Looper.getMainLooper())
+                    val closed = AtomicBoolean(false)
+
+                    fun closeGattOnce(g: BluetoothGatt?) {
+                        if (g != null && closed.compareAndSet(false, true)) {
+                            mainHandler.removeCallbacksAndMessages(null)
+                            try { g.close() } catch (_: Exception) {}
+                        }
+                    }
 
                     fun fail(reason: String) {
                         FileLog.e(TAG, "OTA 授权失败: $reason")
                         try { gatt?.disconnect() } catch (_: Exception) {}
+                        mainHandler.postDelayed({ closeGattOnce(gatt) }, 1500L)
                         if (cont.isActive) cont.resume(Result.failure(Exception(reason)))
                     }
 
-                    fun doSendAuth() {
-                        if (!cmdCccdDone || authSent) return
+                    fun doSendAuth(nonce: ByteArray) {
+                        if (!cmdCccdDone || !nonceHandshaked || authSent) return
                         authSent = true
-                        FileLog.i(TAG, ">>> 发送 OTA 授权加密帧 >>>")
-                        val encrypted = CryptoUtils.buildOtaAuthFrame(aesKey)
+                        val seq = 1.toByte()
+                        expectedOtaSeq = seq.toInt() and 0xFF
+                        FileLog.i(TAG, ">>> 发送 V2 OTA 授权加密帧 (seq=$expectedOtaSeq) >>>")
+                        val encrypted = CryptoUtils.buildOtaAuthFrame(aesKey, seq, nonce)
                         cmdChar?.let {
                             it.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                             it.value = encrypted
-                            gatt?.writeCharacteristic(it)
+                            if (gatt?.writeCharacteristic(it) != true) {
+                                fail("CMD OTA auth write rejected")
+                            }
+                        } ?: fail("CMD characteristic lost")
+                    }
+
+                    fun tryProceedToAuth() {
+                        val nonce = receivedConnNonce ?: return
+                        if (!nonceWriteDone || nonceHandshaked) return
+                        nonceHandshaked = true
+                        doSendAuth(nonce)
+                    }
+
+                    fun doRequestNonce() {
+                        if (!cmdCccdDone || nonceRequested) return
+                        nonceRequested = true
+                        FileLog.i(TAG, ">>> 请求 V2 OTA 连接挑战字 (CMD_GET_NONCE) >>>")
+                        cmdChar?.let {
+                            it.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                            it.value = CryptoUtils.buildGetNonceFrame()
+                            if (gatt?.writeCharacteristic(it) != true) {
+                                fail("CMD nonce request write rejected")
+                            }
                         } ?: fail("CMD characteristic lost")
                     }
 
                     val callback = object : BluetoothGattCallback() {
                         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
                             if (status != BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_DISCONNECTED) {
-                                g.close()
+                                closeGattOnce(g)
                                 if (cont.isActive) {
                                     cont.resume(Result.failure(Exception("GATT error: status=$status")))
                                 } else {
@@ -806,10 +1113,13 @@ class BleGattClient {
                             }
                             when (newState) {
                                 BluetoothProfile.STATE_CONNECTED -> {
-                                    g.requestMtu(512)
+                                    if (!g.requestMtu(512)) {
+                                        FileLog.w(TAG, "[OTA] requestMtu(512) 返回 false，直接发现服务")
+                                        g.discoverServices()
+                                    }
                                 }
                                 BluetoothProfile.STATE_DISCONNECTED -> {
-                                    g.close()
+                                    closeGattOnce(g)
                                     if (cont.isActive) {
                                         cont.resume(Result.failure(Exception("Device disconnected")))
                                     } else {
@@ -820,8 +1130,8 @@ class BleGattClient {
                         }
 
                         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-                            FileLog.i(TAG, "[OTA] MTU=$mtu")
-                            mtuValue = mtu
+                            FileLog.i(TAG, "[OTA] MTU=$mtu status=$status")
+                            if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) mtuValue = mtu
                             g.discoverServices()
                         }
 
@@ -839,7 +1149,7 @@ class BleGattClient {
 
                             if (cmdChar == null) {
                                 if (otaControlChar != null) {
-                                    // Bootloader mode: no Core service → 跳过授权
+                                    // Bootloader 模式无 Core 服务，跳过授权
                                     FileLog.i(TAG, "[OTA] Bootloader mode detected — skip auth")
                                     val session = OtaSession(g, otaControlChar, null, mtuValue, needAuth = false)
                                     createdSession = session
@@ -857,29 +1167,62 @@ class BleGattClient {
                                 ?: cmdChar!!.descriptors.firstOrNull { it.uuid.toString().contains("2902", true) }
                             if (cccd != null) {
                                 cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                                g.writeDescriptor(cccd)
+                                if (!g.writeDescriptor(cccd)) {
+                                    fail("CMD CCCD write rejected")
+                                }
                             } else {
                                 cmdCccdDone = true
-                                doSendAuth()
+                                doRequestNonce()
                             }
                         }
 
                         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
                             if (d.characteristic.uuid == cmdUuid) {
+                                if (status != BluetoothGatt.GATT_SUCCESS) {
+                                    fail("CMD CCCD write failed: status=$status")
+                                    return
+                                }
                                 cmdCccdDone = true
-                                doSendAuth()
+                                doRequestNonce()
                             }
                         }
 
                         override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
-                            if (ch.uuid == otaControlUuid) {
-                                createdSession?.handleWriteComplete(status)
+                            when (ch.uuid) {
+                                cmdUuid -> {
+                                    if (!nonceHandshaked) {
+                                        if (status != BluetoothGatt.GATT_SUCCESS) {
+                                            fail("CMD nonce request write failed: status=$status")
+                                        } else {
+                                            nonceWriteDone = true
+                                            tryProceedToAuth()
+                                        }
+                                    }
+                                }
+                                otaControlUuid -> createdSession?.handleWriteComplete(status)
                             }
                         }
 
                         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
                             if (ch.uuid == cmdUuid) {
+                                if (!nonceHandshaked) {
+                                    if (value.size >= 2 && YuiTagProtocol.extractSeq(value) == 0) {
+                                        val nonce = CryptoUtils.parseGetNonceResponse(value)
+                                        if (nonce == null) {
+                                            fail("OTA ConnNonce 握手失败 (status=0x${YuiTagProtocol.extractStatus(value).toString(16)})")
+                                        } else {
+                                            receivedConnNonce = nonce
+                                            tryProceedToAuth()
+                                        }
+                                    }
+                                    return
+                                }
+                                val respSeq = YuiTagProtocol.extractSeq(value)
                                 val statusByte = YuiTagProtocol.extractStatus(value)
+                                if (value.size < 2 || respSeq != expectedOtaSeq) {
+                                    FileLog.w(TAG, "忽略不匹配 OTA 授权响应: 期望Seq=$expectedOtaSeq actualLen=${value.size} 实际Seq=$respSeq")
+                                    return
+                                }
                                 FileLog.i(TAG, "<<< OTA 授权响应: 0x${statusByte.toString(16)} (${YuiTagProtocol.statusDescription(statusByte)})")
                                 if (statusByte == YuiTagProtocol.STATUS_SUCCESS) {
                                     FileLog.i(TAG, "══════ OTA 授权成功! ══════")
@@ -896,19 +1239,7 @@ class BleGattClient {
                         @Suppress("DEPRECATION")
                         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
                             val value = ch.value ?: return
-                            if (ch.uuid == cmdUuid) {
-                                val statusByte = YuiTagProtocol.extractStatus(value)
-                                FileLog.i(TAG, "<<< OTA 授权响应(legacy): 0x${statusByte.toString(16)} (${YuiTagProtocol.statusDescription(statusByte)})")
-                                if (statusByte == YuiTagProtocol.STATUS_SUCCESS) {
-                                    FileLog.i(TAG, "══════ OTA 授权成功! ══════")
-                                    val session = OtaSession(g, otaControlChar, null, mtuValue)
-                                    createdSession = session
-                                    if (cont.isActive) cont.resume(Result.success(session))
-                                } else {
-                                    createdSession = OtaSession(g, otaControlChar, null, mtuValue)
-                                    fail("OTA 授权被拒绝: ${YuiTagProtocol.statusDescription(statusByte)}")
-                                }
-                            }
+                            onCharacteristicChanged(g, ch, value)
                         }
                     }
 
@@ -919,7 +1250,8 @@ class BleGattClient {
                         }
 
                     cont.invokeOnCancellation {
-                        try { gatt?.disconnect(); gatt?.close() } catch (_: Exception) {}
+                        try { gatt?.disconnect() } catch (_: Exception) {}
+                        closeGattOnce(gatt)
                     }
                 }
             }
@@ -949,10 +1281,20 @@ class BleGattClient {
                     val otaSvcUuid = UUID.fromString(YuiTagProtocol.OTA_SERVICE_UUID)
                     val otaControlUuid = UUID.fromString(YuiTagProtocol.OTA_CONTROL_CHAR_UUID)
                     val otaDataUuid = UUID.fromString(YuiTagProtocol.OTA_DATA_CHAR_UUID)
+                    val mainHandler = Handler(Looper.getMainLooper())
+                    val closed = AtomicBoolean(false)
+
+                    fun closeGattOnce(g: BluetoothGatt?) {
+                        if (g != null && closed.compareAndSet(false, true)) {
+                            mainHandler.removeCallbacksAndMessages(null)
+                            try { g.close() } catch (_: Exception) {}
+                        }
+                    }
 
                     fun fail(reason: String) {
                         FileLog.e(TAG, "Bootloader连接失败: $reason")
                         try { gatt?.disconnect() } catch (_: Exception) {}
+                        mainHandler.postDelayed({ closeGattOnce(gatt) }, 1500L)
                         if (cont.isActive) cont.resume(Result.failure(Exception(reason)))
                     }
 
@@ -960,7 +1302,7 @@ class BleGattClient {
                         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
                             FileLog.i("GATT", "[BL] onConnStateChange status=$status newState=$newState")
                             if (status != BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_DISCONNECTED) {
-                                g.close()
+                                closeGattOnce(g)
                                 if (cont.isActive) {
                                     cont.resume(Result.failure(Exception("Bootloader GATT error: status=$status")))
                                 } else {
@@ -974,11 +1316,11 @@ class BleGattClient {
                                     if (!g.requestMtu(247)) {
                                         g.discoverServices()
                                     }
-                                    // onMtuChanged 内调用 discoverServices()
+                                    // discoverServices() 在 onMtuChanged 内触发
                                 }
                                 BluetoothProfile.STATE_DISCONNECTED -> {
                                     FileLog.i("GATT", "[BL] Disconnected")
-                                    g.close()
+                                    closeGattOnce(g)
                                     if (cont.isActive) {
                                         cont.resume(Result.failure(Exception("Bootloader disconnected")))
                                     } else {
@@ -1034,7 +1376,8 @@ class BleGattClient {
                         }
 
                     cont.invokeOnCancellation {
-                        try { gatt?.disconnect(); gatt?.close() } catch (_: Exception) {}
+                        try { gatt?.disconnect() } catch (_: Exception) {}
+                        closeGattOnce(gatt)
                     }
                 }
             }
@@ -1062,8 +1405,15 @@ class BleGattClient {
                     var cmdChar: BluetoothGattCharacteristic? = null
                     var smpChar: BluetoothGattCharacteristic? = null
                     var cmdCccdDone = false
+                    var nonceRequested = false
+                    var nonceWriteDone = false
+                    var nonceWriteRetries = 0
+                    var receivedConnNonce: ByteArray? = null
+                    var nonceHandshaked = false
                     var authSent = false
                     var authDone = false
+                    var otaSeqCounter = 1
+                    var expectedOtaSeq = 0
                     var mtuValue = 23
                     var createdSession: NcsOtaSession? = null
 
@@ -1073,20 +1423,33 @@ class BleGattClient {
                     val smpChrUuid = UUID.fromString(McumgrProtocol.SMP_CHAR_UUID)
 
                     val mainHandler = Handler(Looper.getMainLooper())
+                    val closed = AtomicBoolean(false)
+
+                    fun closeGattOnce(g: BluetoothGatt?) {
+                        if (g != null && closed.compareAndSet(false, true)) {
+                            mainHandler.removeCallbacksAndMessages(null)
+                            try { g.close() } catch (_: Exception) {}
+                        }
+                    }
 
                     fun fail(reason: String) {
                         FileLog.e(TAG, "NCS OTA 失败: $reason")
                         try { gatt?.disconnect() } catch (_: Exception) {}
+                        mainHandler.postDelayed({ closeGattOnce(gatt) }, 1500L)
                         if (cont.isActive) cont.resume(Result.failure(Exception(reason)))
                     }
 
                     var authWriteRetries = 0
                     fun doSendAuth() {
-                        if (!cmdCccdDone || authDone) return
+                        if (!cmdCccdDone || !nonceHandshaked || authDone) return
                         if (authSent && authWriteRetries >= 3) return
+                        val nonce = receivedConnNonce ?: run { fail("ConnNonce missing"); return }
                         authSent = true
-                        FileLog.i(TAG, ">>> 发送 NCS OTA 授权加密帧 (0x6F) (尝试第${authWriteRetries + 1}次) >>>")
-                        val encrypted = CryptoUtils.buildOtaAuthFrame(aesKey)
+                        val seq = otaSeqCounter.toByte()
+                        otaSeqCounter = if (otaSeqCounter >= 255) 1 else otaSeqCounter + 1
+                        expectedOtaSeq = seq.toInt() and 0xFF
+                        FileLog.i(TAG, ">>> 发送 V2 NCS OTA 授权加密帧 (0x6F, seq=$expectedOtaSeq, 尝试第${authWriteRetries + 1}次) >>>")
+                        val encrypted = CryptoUtils.buildOtaAuthFrame(aesKey, seq, nonce)
                         val ch = cmdChar ?: run { fail("CMD characteristic lost"); return }
                         ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                         ch.value = encrypted
@@ -1099,6 +1462,33 @@ class BleGattClient {
                                 mainHandler.postDelayed({ doSendAuth() }, 50L)
                             } else {
                                 fail("CMD characteristic write rejected")
+                            }
+                        }
+                    }
+
+                    fun tryProceedToAuth() {
+                        if (!nonceWriteDone || receivedConnNonce == null || nonceHandshaked) return
+                        nonceHandshaked = true
+                        mainHandler.post { doSendAuth() }
+                    }
+
+                    fun doRequestNonce() {
+                        if (!cmdCccdDone || nonceHandshaked) return
+                        if (nonceRequested && nonceWriteRetries >= 3) return
+                        nonceRequested = true
+                        FileLog.i(TAG, ">>> 请求 V2 NCS OTA 连接挑战字 (CMD_GET_NONCE, 尝试第${nonceWriteRetries + 1}次) >>>")
+                        val ch = cmdChar ?: run { fail("CMD characteristic lost"); return }
+                        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        ch.value = CryptoUtils.buildGetNonceFrame()
+                        val ok = gatt?.writeCharacteristic(ch) ?: false
+                        if (!ok) {
+                            nonceWriteRetries++
+                            if (nonceWriteRetries < 4) {
+                                FileLog.w(TAG, "[NCS] 写入 CMD_GET_NONCE 返回 false (底层忙)，50ms后重试...")
+                                nonceRequested = false
+                                mainHandler.postDelayed({ doRequestNonce() }, 50L)
+                            } else {
+                                fail("CMD nonce request write rejected")
                             }
                         }
                     }
@@ -1162,7 +1552,7 @@ class BleGattClient {
                     val callback = object : BluetoothGattCallback() {
                         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
                             if (status != BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_DISCONNECTED) {
-                                g.close()
+                                closeGattOnce(g)
                                 if (cont.isActive) {
                                     cont.resume(Result.failure(Exception("GATT error: status=$status")))
                                 } else {
@@ -1181,7 +1571,7 @@ class BleGattClient {
                                     }
                                 }
                                 BluetoothProfile.STATE_DISCONNECTED -> {
-                                    g.close()
+                                    closeGattOnce(g)
                                     if (cont.isActive) {
                                         cont.resume(Result.failure(Exception("Device disconnected")))
                                     } else {
@@ -1192,8 +1582,8 @@ class BleGattClient {
                         }
 
                         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-                            FileLog.i(TAG, "[NCS] MTU=$mtu")
-                            mtuValue = mtu
+                            FileLog.i(TAG, "[NCS] MTU=$mtu status=$status")
+                            if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) mtuValue = mtu
                             g.discoverServices()
                         }
 
@@ -1221,10 +1611,12 @@ class BleGattClient {
                                     ?: cmdChar!!.descriptors.firstOrNull { it.uuid.toString().contains("2902", true) }
                                 if (cccd != null) {
                                     cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                                    g.writeDescriptor(cccd)
+                                    if (!g.writeDescriptor(cccd)) {
+                                        fail("CMD CCCD write rejected"); return
+                                    }
                                 } else {
                                     cmdCccdDone = true
-                                    mainHandler.post { doSendAuth() }
+                                    mainHandler.post { doRequestNonce() }
                                 }
                             } else {
                                 // Phase B：授权完成后发现 SMP 服务 (兼容动态 SMP 模式)
@@ -1233,10 +1625,14 @@ class BleGattClient {
                         }
 
                         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+                            if (status != BluetoothGatt.GATT_SUCCESS) {
+                                fail("CCCD write failed: char=${d.characteristic.uuid} status=$status")
+                                return
+                            }
                             when (d.characteristic.uuid) {
                                 cmdUuid -> {
                                     cmdCccdDone = true
-                                    mainHandler.post { doSendAuth() }
+                                    mainHandler.post { doRequestNonce() }
                                 }
                                 smpChrUuid -> {
                                     smpChar?.let { createSession(g, it) }
@@ -1244,10 +1640,47 @@ class BleGattClient {
                             }
                         }
 
+                        override fun onCharacteristicWrite(
+                            g: BluetoothGatt,
+                            ch: BluetoothGattCharacteristic,
+                            status: Int
+                        ) {
+                            when (ch.uuid) {
+                                cmdUuid -> {
+                                    if (!nonceHandshaked) {
+                                        if (status != BluetoothGatt.GATT_SUCCESS) {
+                                            fail("CMD nonce request write failed: status=$status")
+                                        } else {
+                                            nonceWriteDone = true
+                                            tryProceedToAuth()
+                                        }
+                                    }
+                                }
+                                smpChrUuid -> createdSession?.handleWriteComplete(status)
+                            }
+                        }
+
                         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
                             when (ch.uuid) {
                                 cmdUuid -> {
+                                    if (!nonceHandshaked) {
+                                        if (value.size >= 2 && YuiTagProtocol.extractSeq(value) == 0) {
+                                            val nonce = CryptoUtils.parseGetNonceResponse(value)
+                                            if (nonce == null) {
+                                                fail("NCS OTA ConnNonce 握手失败 (status=0x${YuiTagProtocol.extractStatus(value).toString(16)})")
+                                            } else {
+                                                receivedConnNonce = nonce
+                                                tryProceedToAuth()
+                                            }
+                                        }
+                                        return
+                                    }
+                                    val respSeq = YuiTagProtocol.extractSeq(value)
                                     val statusByte = YuiTagProtocol.extractStatus(value)
+                                    if (value.size < 2 || respSeq != expectedOtaSeq) {
+                                        FileLog.w(TAG, "忽略不匹配 NCS OTA 授权响应: 期望Seq=$expectedOtaSeq actualLen=${value.size} 实际Seq=$respSeq")
+                                        return
+                                    }
                                     FileLog.i(TAG, "<<< NCS OTA 授权响应: 0x${statusByte.toString(16)} (${YuiTagProtocol.statusDescription(statusByte)})")
                                     if (statusByte == YuiTagProtocol.STATUS_SUCCESS) {
                                         authDone = true
@@ -1300,7 +1733,8 @@ class BleGattClient {
                         }
 
                     cont.invokeOnCancellation {
-                        try { gatt?.disconnect(); gatt?.close() } catch (_: Exception) {}
+                        try { gatt?.disconnect() } catch (_: Exception) {}
+                        closeGattOnce(gatt)
                     }
                 }
             }

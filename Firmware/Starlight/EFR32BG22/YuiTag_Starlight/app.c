@@ -25,7 +25,7 @@
 static YuiTagDevice g_dev;
 static bool         g_initialized = false;
 
-// 连续快速上电出厂复位触发标记 (在延时前检测计数)
+// 预留出厂复位触发标记
 static bool         s_pending_factory_reset = false;
 
 bool app_is_factory_reset_triggered(void)
@@ -47,7 +47,6 @@ static void periodic_timer_callback(app_timer_t *timer, void *data)
 /* --- 应用程序初始化 --- */
 void app_init(void)
 {
-    // 初始化板级外设
     platform_init();
 
 #if defined(DEBUG) || (defined(YUITAG_LOG_ENABLE) && YUITAG_LOG_ENABLE)
@@ -55,7 +54,6 @@ void app_init(void)
     sl_sleeptimer_delay_millisecond(3000);
 #endif
 
-    // 初始化加密子系统
     yuitag_crypto_init();
 
     // 启动周期性心跳与电量检测定时器 (SDK自动处理EM2低功耗休眠)
@@ -73,7 +71,6 @@ void app_process_action(void)
         return;
     }
 
-    // 等待 BLE 栈 boot 事件完成初始化
     if (!g_initialized) {
         return;
     }
@@ -88,7 +85,6 @@ void sl_bt_on_event(sl_bt_msg_t *evt)
         g_initialized = false;
     }
 
-    // 分发至 YuiTag BLE 处理层
     yuitag_ble_on_event(evt, &g_dev);
 
     // Boot 事件完成后在应用层执行闭环业务处理
@@ -98,17 +94,19 @@ void sl_bt_on_event(sl_bt_msg_t *evt)
 
 #ifndef IS_SPARKS
         yuitag_findmy_init();
-        yuitag_ble_update_param_value(&g_dev);
         if (g_dev.findmyEnabled) {
-            if (!yuitag_findmy_enable()) {
+            if (yuitag_findmy_enable()) {
+                yuitag_findmy_update_battery(g_dev.batteryLevel);
+            } else if (!g_dev.isBound || !yuitag_findmy_has_seed()) {
                 g_dev.findmyEnabled = false;
                 platform_log("[FINDMY] Enable failed at boot, reverting flag");
-                yuitag_ble_update_param_value(&g_dev);
             } else {
-                yuitag_findmy_update_battery(g_dev.batteryLevel);
+                platform_log("[FINDMY] Deferred at boot until time sync");
             }
         }
 #endif
+        yuitag_ble_update_param_value(&g_dev);
+        yuitag_ble_update_advertising(&g_dev, true);
     }
 }
 

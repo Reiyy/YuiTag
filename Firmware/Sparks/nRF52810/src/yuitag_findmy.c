@@ -35,6 +35,7 @@ static bool s_keys_load_key(uint8_t index, uint8_t key_out[FINDMY_KEY_LEN]);
 static uint8_t  s_key_count = 0;
 static uint8_t  s_current_idx = 0;
 static uint32_t s_period_seconds = FINDMY_DEFAULT_PERIOD_SEC;
+static bool     s_period_persist_pending = false;
 static uint32_t s_last_rotate_ms = 0;
 static uint8_t  s_battery_status = 0;
 static uint8_t  s_last_error = 0;
@@ -239,13 +240,6 @@ bool yuitag_findmy_reload_keys(void)
     uint16_t curIdx = platform_storage_load_u16(NVM3_KEY_FINDMY_CURRENT_IDX, 0);
     s_current_idx = (curIdx < s_key_count) ? (uint8_t)curIdx : 0;
     platform_log("[FINDMY] Keys ready: %d keys, current_idx=%d", s_key_count, s_current_idx);
-
-    if (s_advertising) {
-        uint8_t curKey[FINDMY_KEY_LEN];
-        if (s_keys_load_key(s_current_idx, curKey)) {
-            platform_findmy_adv_start(curKey, s_battery_status);
-        }
-    }
     return true;
 }
 
@@ -277,6 +271,7 @@ void yuitag_findmy_tick(void)
     if ((now - s_last_rotate_ms) >= (s_period_seconds * 1000UL)) {
         s_last_rotate_ms = now;
         s_current_idx = (s_current_idx + 1) % s_key_count;
+        platform_storage_save_u16(NVM3_KEY_FINDMY_CURRENT_IDX, s_current_idx);
 
         uint8_t nextKey[FINDMY_KEY_LEN];
         if (s_keys_load_key(s_current_idx, nextKey)) {
@@ -356,10 +351,20 @@ void yuitag_findmy_set_period(uint32_t seconds)
     if (seconds == s_period_seconds) return;
 
     s_period_seconds = seconds;
+    s_period_persist_pending = true;
+    s_last_rotate_ms = platform_millis();
+    platform_log("[FINDMY] Period set to %lu sec (persist queued)", seconds);
+}
+
+void yuitag_findmy_persist_period(void)
+{
+    if (!s_period_persist_pending) {
+        return;
+    }
+    s_period_persist_pending = false;
     platform_storage_save_bytes(NVM3_KEY_FINDMY_PERIOD_SEC,
                                 (uint8_t *)&s_period_seconds, sizeof(s_period_seconds));
-    s_last_rotate_ms = platform_millis();
-    platform_log("[FINDMY] Period set to %lu sec", seconds);
+    platform_log("[FINDMY] Period persisted: %lu sec", s_period_seconds);
 }
 
 uint32_t yuitag_findmy_get_period(void)
@@ -413,9 +418,15 @@ void yuitag_findmy_clear_seed(void)
     }
     s_key_count = 0;
     s_current_idx = 0;
+    s_period_seconds = FINDMY_DEFAULT_PERIOD_SEC;
+    s_period_persist_pending = false;
+    s_last_rotate_ms = 0;
+    s_battery_status = 0;
+    s_last_error = 0;
     platform_storage_remove(NVM3_KEY_FINDMY_KEY_COUNT);
     platform_storage_remove(NVM3_KEY_FINDMY_CURRENT_IDX);
     platform_storage_remove(NVM3_KEY_FINDMY_KEYS_BLOB);
+    platform_storage_remove(NVM3_KEY_FINDMY_PERIOD_SEC);
     platform_log("[FINDMY] Keys cleared");
 }
 

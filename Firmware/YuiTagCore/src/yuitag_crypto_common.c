@@ -84,21 +84,39 @@ void yuitag_crypto_make_system_id(const uint8_t mac[6], uint8_t out[8])
 }
 
 // ============================================================
-// CRC-8 (多项式 0x07, 初始值 0x00)
+// HMAC-SHA256 截断认证标签 (4 字节, 前置连接级 ConnNonce)
 // ============================================================
-uint8_t yuitag_crypto_crc8(const uint8_t *data, size_t len)
+bool yuitag_crypto_hmac_tag4(const uint8_t *nonce, size_t nonceLen,
+                             const uint8_t *data, size_t len, uint8_t tagOut[V2_TAG_LEN])
 {
-    if (!data || len == 0) {
-        return 0x00;
+    if (!s_aesKeyReady || !nonce || nonceLen != V2_CONN_NONCE_LEN || !data || !tagOut) {
+        return false;
     }
-    uint8_t crc = 0x00;
-    while (len--) {
-        crc ^= *data++;
-        for (uint8_t i = 0; i < 8; i++) {
-            crc = (crc & 0x80) ? ((crc << 1) ^ 0x07) : (crc << 1);
-        }
+    uint8_t mac[SHA256_HASH_LEN];
+    bool ok = platform_crypto_hmac_sha256(s_aesKeyRaw, nonce, nonceLen, data, len, mac);
+    if (ok) {
+        memcpy(tagOut, mac, V2_TAG_LEN);
     }
-    return crc;
+    memset(mac, 0, sizeof(mac));
+    return ok;
+}
+
+bool yuitag_crypto_verify_hmac_tag4(const uint8_t *nonce, size_t nonceLen,
+                                    const uint8_t *data, size_t len, const uint8_t expectedTag[V2_TAG_LEN])
+{
+    if (!expectedTag) {
+        return false;
+    }
+    uint8_t calc[V2_TAG_LEN];
+    if (!yuitag_crypto_hmac_tag4(nonce, nonceLen, data, len, calc)) {
+        return false;
+    }
+    uint8_t diff = 0;
+    for (size_t i = 0; i < V2_TAG_LEN; i++) {
+        diff |= (uint8_t)(calc[i] ^ expectedTag[i]);
+    }
+    memset(calc, 0, sizeof(calc));
+    return (diff == 0);
 }
 
 // ============================================================
@@ -130,12 +148,12 @@ bool yuitag_crypto_get_aes_key(uint8_t keyOut[AES_KEY_LEN])
     return true;
 }
 
-bool yuitag_crypto_aes_ctr(const uint8_t *input, size_t len, uint8_t *output)
+bool yuitag_crypto_aes_ctr_iv(const uint8_t iv[16], const uint8_t *input, size_t len, uint8_t *output)
 {
-    if (!s_aesKeyReady || len == 0) {
+    if (!s_aesKeyReady || len == 0 || !iv) {
         return false;
     }
-    return platform_crypto_aes128_ctr(s_aesKeyRaw, input, len, output);
+    return platform_crypto_aes128_ctr_iv(s_aesKeyRaw, iv, input, len, output);
 }
 
 // ============================================================

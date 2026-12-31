@@ -106,6 +106,11 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
     }
     // 关闭弹窗后的短冷却（15s 内不重弹），键为 uid，值为冷却结束时间戳
     private val cooldownUntilByUid = mutableMapOf<String, Long>()
+    // V2 广播标志与校时时间戳缓存（避免短时重复校时）
+    private val adHasEcdhByUid = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val adTimeSyncedByUid = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val adTimeSyncedUpdatedAtMsByUid = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val lastTimeSyncAtMsByUid = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private var boundDevicesLoaded = false
     // initRepository 仅在首次调用时启动收集器，避免反复重组导致协程累积
     private var repositoryInitialized = false
@@ -125,8 +130,9 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
     // --- 精简模式 ---
     private var liteMode = false
 
-    // --- 前后台跟踪 ---
+    // --- 前后台与主页路由可见性跟踪 ---
     private var isInForeground = true
+    private var isMainVisible = true
 
     companion object {
         private const val SCAN_MAX_DURATION_MS = 20_000L        // 单次扫描最长 20 秒
@@ -369,7 +375,7 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         periodicScanJob = viewModelScope.launch {
             while (isActive) {
                 delay(PERIODIC_SCAN_INTERVAL_MS)
-                if (!isInForeground) continue
+                if (!isInForeground || !isMainVisible) continue
                 periodicScanOnce()
             }
         }
@@ -405,11 +411,20 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
     private fun processScanResultForPeriodic(result: ScanResult, found: MutableSet<String>) {
         val record = result.scanRecord ?: return
         val adData = YuiTagProtocol.parseManufacturerData(record)
-        val uid = adData?.shortUid ?: result.device.name?.let { YuiTagProtocol.extractShortUidFromName(it) } ?: return
+        val boundDevicesSnapshot = _boundDevices.value
+        val uid = adData?.uid ?: run {
+            val shortUid = result.device.name?.let { YuiTagProtocol.extractShortUidFromName(it) } ?: return
+            boundDevicesSnapshot.singleOrNull { YuiTagProtocol.uidMatches(shortUid, it.uid) }?.uid ?: return
+        }
 
         val boundUids = _boundDevices.value.map { it.uid }.toSet()
         if (uid in boundUids) {
             found.add(uid)
+            adData?.hasEcdh?.let { adHasEcdhByUid[uid] = it }
+            adData?.timeSynced?.let {
+                adTimeSyncedByUid[uid] = it
+                adTimeSyncedUpdatedAtMsByUid[uid] = System.currentTimeMillis()
+            }
             val states = _uiState.value.deviceConnectionStates.toMutableMap()
             if (states[uid] != DeviceConnectionState.CONNECTED && states[uid] != DeviceConnectionState.ONLINE) {
                 states[uid] = DeviceConnectionState.ONLINE
@@ -418,6 +433,9 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
 
             // 周期扫描同样刷新"上次在线"（实时 rssi/lastSeen + 节流持久化）
             val existingBound = _boundDevices.value.find { it.uid == uid }
+            if (adData != null && adData.version > 0 && existingBound != null && existingBound.version != adData.version) {
+                viewModelScope.launch { repository.updateProtocolVersion(uid, adData.version) }
+            }
             val existingDevice = repository.getDevice(uid)
             val lastSeen = System.currentTimeMillis()
             repository.upsertScannedDevice(
@@ -426,7 +444,7 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
                     name = existingBound?.name ?: result.device.name ?: "YuiTag_${uid.take(4)}",
                     rssi = result.rssi,
                     txPower = 0,
-                    version = existingBound?.version ?: existingDevice?.version ?: 0,
+                    version = adData?.version ?: existingBound?.version ?: existingDevice?.version ?: YuiTagProtocol.PROTOCOL_VERSION_V2,
                     battery = adData?.battery ?: existingDevice?.battery ?: -1,
                     isBound = true,
                     aesKey = existingBound?.aesKey ?: existingDevice?.aesKey,
@@ -482,10 +500,26 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
                 // 优先执行用户传入的就绪回调（例如响铃），杜绝被耗时校时阻塞
                 if (isActive) onConnected?.invoke(session)
                 if (isActive && findmyEnabled) {
-                    launch {
-                        val synced = session.timeSync(System.currentTimeMillis() / 1000)
-                        if (synced && isActive) {
-                            Toast.makeText(getApplication(), "Tag校时成功", Toast.LENGTH_SHORT).show()
+                    val isSparksDev = (adHasEcdhByUid[uid] == false) || YuiTagProtocol.isSparks(
+                        name = device.name,
+                        platform = device.firmwarePlatform,
+                        model = device.productModel,
+                        hasFixedKeys = device.fixedKeysJson.isNotEmpty()
+                    )
+                    val nowMs = System.currentTimeMillis()
+                    val adFresh = (nowMs - (adTimeSyncedUpdatedAtMsByUid[uid] ?: 0L)) < 5 * 60_000L
+                    val alreadySyncedRecently = (adTimeSyncedByUid[uid] == true) && adFresh &&
+                        (nowMs - (lastTimeSyncAtMsByUid[uid] ?: 0L) < 6 * 3600_000L)
+                    if (!isSparksDev && !alreadySyncedRecently) {
+                        launch {
+                            val synced = session.timeSync(System.currentTimeMillis() / 1000)
+                            if (synced && isActive) {
+                                val tsNow = System.currentTimeMillis()
+                                lastTimeSyncAtMsByUid[uid] = tsNow
+                                adTimeSyncedByUid[uid] = true
+                                adTimeSyncedUpdatedAtMsByUid[uid] = tsNow
+                                Toast.makeText(getApplication(), "Tag校时成功", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }
                 }
@@ -499,7 +533,7 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun disconnectFromDevice(uid: String) {
+    private suspend fun disconnectFromDevice(uid: String) {
         connectJob?.cancel()
         connectJob = null
         repository.bleConnectionManager.setHeld(uid, false)
@@ -507,23 +541,27 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         val session = repository.bleConnectionManager.getSession(uid)
         if (session != null) {
             if (_uiState.value.ringTargetUid == uid && _uiState.value.ringActive) {
-                try { session.sendRing(false) } catch (_: Exception) {}
+                try { session.sendRingAwait(false, 2000L) } catch (_: Exception) {}
             }
-            repository.bleConnectionManager.disconnect(uid)
+            repository.bleConnectionManager.disconnectIfIdle(uid)
         }
         _uiState.update { it.copy(ringActive = false, ringTargetUid = null) }
 
-        val states = _uiState.value.deviceConnectionStates.toMutableMap()
-        val isOnline = uid in foundDuringScan
-        states[uid] = if (isOnline) DeviceConnectionState.ONLINE else DeviceConnectionState.OFFLINE
-        _uiState.update { it.copy(deviceConnectionStates = states) }
+        if (!repository.bleConnectionManager.isConnected(uid)) {
+            val states = _uiState.value.deviceConnectionStates.toMutableMap()
+            val isOnline = uid in foundDuringScan
+            states[uid] = if (isOnline) DeviceConnectionState.ONLINE else DeviceConnectionState.OFFLINE
+            _uiState.update { it.copy(deviceConnectionStates = states) }
+        }
     }
 
     /** 回列表立即停止响铃，但保留 GATT 连接（供延迟断开窗口内快速重进复用） */
     private fun stopRingIfActive(uid: String) {
         val session = repository.bleConnectionManager.getSession(uid)
         if (session != null && _uiState.value.ringTargetUid == uid && _uiState.value.ringActive) {
-            try { session.sendRing(false) } catch (_: Exception) {}
+            viewModelScope.launch {
+                try { session.sendRingAwait(false, 2000L) } catch (_: Exception) {}
+            }
         }
         _uiState.update { it.copy(ringActive = false, ringTargetUid = null) }
     }
@@ -644,17 +682,12 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         if (session == null) {
             // 未连接：自动建联，连上后响铃（显式用户动作，忽略健康度/在线门槛）
             connectToDevice(uid) { s ->
-                val sent = s.sendRing(true)
-                if (sent) {
-                    _uiState.update { it.copy(ringActive = true, ringTargetUid = uid) }
-                } else {
-                    viewModelScope.launch {
-                        val ok = s.sendRingAwait(true, 1500L)
-                        if (ok) {
-                            _uiState.update { it.copy(ringActive = true, ringTargetUid = uid) }
-                        } else {
-                            Toast.makeText(getApplication(), "发送响铃指令失败，请重试", Toast.LENGTH_SHORT).show()
-                        }
+                viewModelScope.launch {
+                    val ok = s.sendRingAwait(true, 2500L)
+                    if (ok) {
+                        _uiState.update { it.copy(ringActive = true, ringTargetUid = uid) }
+                    } else {
+                        Toast.makeText(getApplication(), "发送响铃指令失败，请重试", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -664,25 +697,17 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         val currentlyActive = _uiState.value.ringActive && _uiState.value.ringTargetUid == uid
 
         if (currentlyActive) {
-            val sent = session.sendRing(false)
             _uiState.update { it.copy(ringActive = false, ringTargetUid = null) }
-            if (!sent) {
-                viewModelScope.launch {
-                    session.sendRingAwait(false, 1500L)
-                }
+            viewModelScope.launch {
+                session.sendRingAwait(false, 2500L)
             }
         } else {
-            val sent = session.sendRing(true)
-            if (sent) {
-                _uiState.update { it.copy(ringActive = true, ringTargetUid = uid) }
-            } else {
-                viewModelScope.launch {
-                    val ok = session.sendRingAwait(true, 1500L)
-                    if (ok) {
-                        _uiState.update { it.copy(ringActive = true, ringTargetUid = uid) }
-                    } else {
-                        Toast.makeText(getApplication(), "发送响铃指令失败，请重试", Toast.LENGTH_SHORT).show()
-                    }
+            viewModelScope.launch {
+                val ok = session.sendRingAwait(true, 2500L)
+                if (ok) {
+                    _uiState.update { it.copy(ringActive = true, ringTargetUid = uid) }
+                } else {
+                    Toast.makeText(getApplication(), "发送响铃指令失败，请重试", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -705,14 +730,23 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(bindingUid = uid, bindError = null, bindProgress = "正在连接设备...") }
 
         viewModelScope.launch {
-            val result = gattClient.bindDevice(bleDevice) { progress ->
+            flushPendingScanned()
+            // 绑定新设备前排空并等待既有单连接物理断开，避免干扰新连接握手
+            repository.bleConnectionManager.disconnectAllAndAwait()
+            val scannedDev = repository.getDevice(uid)
+            val protoVer = scannedDev?.version?.takeIf { it > 0 } ?: YuiTagProtocol.PROTOCOL_VERSION_V2
+            val isSparksHint = adHasEcdhByUid[uid]?.let { !it }
+            val result = gattClient.bindDevice(
+                device = bleDevice,
+                isSparksHint = isSparksHint
+            ) { progress ->
                 _uiState.update { it.copy(bindProgress = progress) }
             }
             result.onSuccess { bindResult ->
                 val disInfo = bindResult.disInfo
                 val device = repository.getDevice(uid)
                 val name = device?.name ?: "YuiTag_${uid.take(4)}"
-                val version = device?.version ?: 0
+                val version = (device?.version ?: 0).let { if (it > 0) it else protoVer }
 
                 val fixedKeysJson = if (bindResult.fixedKeys != null) {
                     CryptoUtils.serializeFixedKeys(bindResult.fixedKeys)
@@ -819,6 +853,7 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
                 }
                 result.onSuccess { ok ->
                     if (ok) {
+                        repository.updateFindMyEnabled(uid, true)
                         _uiState.update { it.copy(bindingUid = null, bindFindMyFailedUid = null, bindSuccessUid = uid) }
                     } else {
                         _uiState.update { it.copy(bindingUid = null, bindFindMyFailedUid = uid, bindError = "FindMy 初始化失败，请重试") }
@@ -1002,16 +1037,18 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         refreshHealthStates()
     }
 
-    // --- 生命周期响应 ---
+    // --- 生命周期响应（区分主页路由切换与宿主 Activity 真正退后台） ---
 
+    /** 主页路由失焦（含跳转到配置/详情/OTA等子页面）：停止地图前台扫描与定位，不触发 60 秒后台断连 */
     fun onPause() {
-        isInForeground = false
+        isMainVisible = false
         stopScan()
         if (!liteMode) locationProvider.stopLocationUpdates()
-        scheduleBackgroundDisconnect()
     }
 
+    /** 主页路由恢复前台 */
     fun onResume() {
+        isMainVisible = true
         isInForeground = true
         backgroundDisconnectJob?.cancel()
         backgroundDisconnectJob = null
@@ -1036,6 +1073,21 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /** 宿主 Activity 退到系统后台/锁屏（ON_STOP）：停扫并开启 60 秒后台自动断连计时 */
+    fun onAppBackground() {
+        isInForeground = false
+        stopScan()
+        if (!liteMode) locationProvider.stopLocationUpdates()
+        scheduleBackgroundDisconnect()
+    }
+
+    /** 宿主 Activity 回到前台（ON_START）：取消 60 秒后台断连计时 */
+    fun onAppForeground() {
+        isInForeground = true
+        backgroundDisconnectJob?.cancel()
+        backgroundDisconnectJob = null
+    }
+
     private fun scheduleBackgroundDisconnect() {
         backgroundDisconnectJob?.cancel()
         backgroundDisconnectJob = viewModelScope.launch {
@@ -1047,10 +1099,16 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
                     // 查找页正在使用该会话：跳过后台断开，避免杀死查找页连接
                     if (repository.bleConnectionManager.isFindPageActive(uid)) return@launch
                     if (_uiState.value.ringTargetUid == uid && _uiState.value.ringActive) {
-                        try { session.sendRing(false) } catch (_: Exception) {}
+                        try { session.sendRingAwait(false, 2000L) } catch (_: Exception) {}
                     }
-                    repository.bleConnectionManager.disconnect(uid)
-                    updateConnectionState(uid, DeviceConnectionState.ONLINE)
+                    repository.bleConnectionManager.disconnectIfIdle(uid)
+                    if (!repository.bleConnectionManager.isConnected(uid)) {
+                        val isOnline = uid in foundDuringScan
+                        updateConnectionState(
+                            uid,
+                            if (isOnline) DeviceConnectionState.ONLINE else DeviceConnectionState.OFFLINE
+                        )
+                    }
                     _uiState.update { it.copy(ringActive = false, ringTargetUid = null) }
                 }
             }
@@ -1086,6 +1144,7 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         val rssi = result.rssi
 
         val adData = YuiTagProtocol.parseManufacturerData(record)
+        val boundDevicesSnapshot = _boundDevices.value
 
         val uid: String
         val version: Int
@@ -1093,17 +1152,23 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         val battery: Int
 
         if (adData != null) {
-            uid = adData.shortUid
+            uid = adData.uid
             version = adData.version
             isBound = adData.isBound
+            adData.hasEcdh?.let { adHasEcdhByUid[uid] = it }
+            adData.timeSynced?.let {
+                adTimeSyncedByUid[uid] = it
+                adTimeSyncedUpdatedAtMsByUid[uid] = System.currentTimeMillis()
+            }
             battery = adData.battery ?: (repository.getDevice(uid)?.battery ?: -1)
         } else {
             val name = device.name ?: return
-            val nameUid = YuiTagProtocol.extractShortUidFromName(name) ?: return
-            uid = nameUid
-            version = 0
-            isBound = false
-            battery = -1
+            val shortUid = YuiTagProtocol.extractShortUidFromName(name) ?: return
+            val matchedBound = boundDevicesSnapshot.singleOrNull { YuiTagProtocol.uidMatches(shortUid, it.uid) } ?: return
+            uid = matchedBound.uid
+            version = matchedBound.version
+            isBound = true
+            battery = matchedBound.battery
         }
 
         // 诊断日志：扫描到的 YuiTag 设备
@@ -1138,6 +1203,9 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
 
         // 持久化已绑定设备的 MAC（仅地址变化时写库）
         if (isAlreadyBound || isBound) {
+            if (version > 0 && existingBound != null && existingBound.version != version) {
+                viewModelScope.launch { repository.updateProtocolVersion(uid, version) }
+            }
             val cachedMac = existingBound?.macAddress.orEmpty()
             if (cachedMac != device.address) {
                 viewModelScope.launch { repository.saveMacAddress(uid, device.address) }
@@ -1146,7 +1214,7 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
             viewModelScope.launch { repository.updateLastSeen(uid, dev.lastSeen, rssi) }
         }
 
-        // 电量直接从广播包读取（0x180F 电池服务，含 0% 合法值）
+        // 电量从 V2 厂商广播读取（含 0% 合法值）
         val adBattery = adData?.battery
         if (adBattery != null) {
             _uiState.update { it.copy(deviceBatteries = it.deviceBatteries + (uid to adBattery)) }
@@ -1156,7 +1224,6 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        // Track found devices
         val boundUids = _boundDevices.value.map { it.uid }.toSet()
         if (uid in boundUids) {
             foundDuringScan.add(uid)
@@ -1166,7 +1233,7 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update { it.copy(deviceConnectionStates = states) }
             }
 
-            // When all bound devices found, stop immediately
+            // 已绑定设备全部扫到时立即停扫
             val allFound = boundUids.all { it in foundDuringScan }
             if (allFound && _uiState.value.isScanning) {
                 viewModelScope.launch { finishScan(boundUids) }
@@ -1197,7 +1264,6 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         val bottomSheetMode: BottomSheetMode = BottomSheetMode.LIST,
         val selectedDeviceUid: String? = null,
         val isSeparationAlertMasterEnabled: Boolean = true,
-        // Bind popup
         val showBindPopup: Boolean = false,
         val unboundDeviceUid: String? = null,
         val unboundDeviceName: String? = null,
@@ -1207,18 +1273,13 @@ class MapMainViewModel(application: Application) : AndroidViewModel(application)
         val bindError: String? = null,
         // 绑定成功但 FindMy 初始化失败 → 弹窗提供单独重试
         val bindFindMyFailedUid: String? = null,
-        // Ring (toggle)
         val ringActive: Boolean = false,
         val ringTargetUid: String? = null,
-        // Connection states per device
         val deviceConnectionStates: Map<String, DeviceConnectionState> = emptyMap(),
-        // Device health states per device (正常/异常/判断中)
+        // 设备健康状态 (正常/异常/判断中)
         val deviceHealthStates: Map<String, DeviceHealthState> = emptyMap(),
-        // Device batteries cache
         val deviceBatteries: Map<String, Int> = emptyMap(),
-        // FindMy latest locations per device (for map markers)
         val deviceLatestLocations: Map<String, com.reiyy.yuitag.data.local.LocationEntity> = emptyMap(),
-        // Device UIDs currently querying FindMy
         val deviceQueryingUids: Set<String> = emptySet()
     )
 }

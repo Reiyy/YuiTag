@@ -303,7 +303,7 @@ class DetailViewModel(application: Application) : AndroidViewModel(application) 
         val customName: String = "",
         val deviceName: String = "",
         val deviceUid: String = "",
-        val serialNumber: String = "",       // 完整序列号 (12B=24hex)
+        val serialNumber: String = "",       // 完整序列号 (6B=12hex)
         val rssi: Int = 0,
         val version: Int = 0,
         val txPower: Int = 0,

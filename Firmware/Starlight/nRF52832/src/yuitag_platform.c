@@ -47,7 +47,7 @@ uint64_t platform_ticks64(void)
 // ============================================================
 // nRF52832 SAADC 通道 0 采集供电轨 VDD:
 // 增益 1/6，内部基准 0.6V，满量程 3.6V。
-// 14位单端采样，40us 建立时间，4次过采样，首次读取时校准 offset。
+// 14位单端采样，40us 建立时间，16次过采样 (oversampling=4)，每次周期读取首样本校准 offset。
 #define BATTERY_ADC_NODE DT_PATH(zephyr_user)
 
 static int16_t s_batt_raw;
@@ -55,7 +55,6 @@ static int16_t s_batt_raw;
 uint8_t platform_read_battery(void)
 {
     const struct device *adc = DEVICE_DT_GET(DT_IO_CHANNELS_CTLR(BATTERY_ADC_NODE));
-    static bool s_calibrated = false;
 
     if (!device_is_ready(adc)) {
         return 0;
@@ -80,12 +79,11 @@ uint8_t platform_read_battery(void)
             .buffer_size   = sizeof(s_batt_raw),
             .resolution    = 14,
             .oversampling  = 4,
-            .calibrate     = !s_calibrated,
+            .calibrate     = (i == 0),
         };
         if (adc_read(adc, &seq) != 0) {
             return 0;
         }
-        s_calibrated = true;
 
         int32_t val = s_batt_raw;
         if (adc_raw_to_millivolts(adc_ref_internal(adc), ch_cfg.gain,

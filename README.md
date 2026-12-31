@@ -1,6 +1,9 @@
 # YuiTag
-[![License](https://img.shields.io/github/license/Reiyy/YuiTag?color=brightgreen)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/Reiyy/YuiTag?color=brightgreen&include_prereleases)](https://github.com/Reiyy/YuiTag/releases)
+[![App-License](https://img.shields.io/badge/App%20License-GPL--2.0-blue.svg)](./App/LICENSE)
+[![Firmware-License](https://img.shields.io/badge/Firmware%20License-GPL--3.0-blue.svg)](./Firmware/LICENSE)
+[![Hardware-License](https://img.shields.io/badge/Hardware%20License-CERN--OHL--S%20v2-informational.svg)](./Hardware/LICENSE)  
+[![App CI](https://github.com/Reiyy/YuiTag/actions/workflows/app-ci.yml/badge.svg)](https://github.com/Reiyy/YuiTag/actions/workflows/app-ci.yml)
+[![Release](https://img.shields.io/github/v/release/Reiyy/YuiTag?include_prereleases)](https://github.com/Reiyy/YuiTag/releases)
 [![Downloads](https://img.shields.io/github/downloads/Reiyy/YuiTag/total)](https://github.com/Reiyy/YuiTag/releases)
 
 ## 简介 
@@ -86,9 +89,13 @@ Starlight支持**无限**动态密钥的FindMy网络
 ![DeepSeek V4 Flash](https://img.shields.io/badge/DeepSeek_V4_Flash-4D6BFE?logo=deepseek&logoColor=white)
 ![Gemini 3.8 Flash](https://img.shields.io/badge/Gemini_3.8_Flash-8E75B2?logo=googlegemini&logoColor=white)
 ![Gemini 4 Argon](https://img.shields.io/badge/Gemini_4_Argon-8E75B2?logo=googlegemini&logoColor=white)
+![Gemini 4 Hydrogen](https://img.shields.io/badge/Gemini_4_Hydrogen-8E75B2?logo=googlegemini&logoColor=white)
+![Gemini 4 Neon](https://img.shields.io/badge/Gemini_4_Neon-8E75B2?logo=googlegemini&logoColor=white)
+![Gemini 4 Carbon](https://img.shields.io/badge/Gemini_4_Carbon-8E75B2?logo=googlegemini&logoColor=white)
 ![GLM-5.3-Flash](https://img.shields.io/badge/GLM--5.3--Flash-134CFF)
 ![GLM-5.3](https://img.shields.io/badge/GLM--5.3-134CFF)
 ![Claude Opus 4.6](https://img.shields.io/badge/Claude_Opus_4.6-D97757?logo=claude&logoColor=white)
+![Claude Opus 5.5](https://img.shields.io/badge/Claude_Opus_5.5-D97757?logo=claude&logoColor=white)
 ![Kimi K3](https://img.shields.io/badge/Kimi_K3-000000?logo=kimi&logoColor=white)
 
 ## 致谢
@@ -101,7 +108,18 @@ Starlight支持**无限**动态密钥的FindMy网络
 
 ## 许可证
 
-YuiTag 采用 **GNU General Public License v3 (GPL-3)** 许可证 (https://www.gnu.org/licenses/gpl-3.0.html).
+YuiTag 采用 **多许可证(Multi-License)** 发布。不同组件分别适用以下开源许可证：  
+
+App (./App)：  
+采用 **[GNU General Public License v2 or later (GPL-2.0-or-later)](./App/LICENSE)** 许可证.  
+
+固件 (./Firmware)：  
+采用 **[GNU General Public License v3 (GPL-3.0)](./Firmware/LICENSE)** 许可证.  
+
+硬件 (./Hardware)：  
+采用 **[CERN Open Hardware Licence Strongly Reciprocal v2 (CERN-OHL-S v2)](./Hardware/LICENSE)** 许可证.
+
+其他声明以各组件目录下的 LICENSE 文件为准。
 
 ---
 

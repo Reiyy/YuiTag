@@ -61,7 +61,7 @@ fun ManualImportScreen(
     }
 
     fun validate(): String? {
-        if (uid.length != 4) return "UID 必须为 4 位十六进制字符"
+        if (uid.length != 12) return "UID 必须为 12 位十六进制字符"
         if (!uid.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return "UID 只能包含 0-9, A-F"
 
         val aesBytes = hexToBytes(aesKeyHex)
@@ -108,9 +108,11 @@ fun ManualImportScreen(
 
             OutlinedTextField(
                 value = uid,
-                onValueChange = { uid = it.uppercase().take(4) },
+                onValueChange = { input ->
+                    uid = input.uppercase().filter { it in '0'..'9' || it in 'A'..'F' }.take(12)
+                },
                 label = { Text("UID") },
-                placeholder = { Text("4 位十六进制，如 ABCD") },
+                placeholder = { Text("12 位十六进制，如 A1B2C3D4E5F6") },
                 singleLine = true,
                 enabled = !isImporting,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),

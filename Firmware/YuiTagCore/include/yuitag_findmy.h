@@ -2,9 +2,9 @@
 #define YUITAG_FINDMY_H
 
 // ============================================================
-// YuiTag Apple Find My 离线寻物模块接口 (跨平台核心逻辑)
-// 广播控制由各平台通过 platform_findmy_adv_* 回调实现。
-// 整个模块仅在 Starlight 版本编译。
+// YuiTag Apple Find My 离线寻物模块接口
+// Starlight 使用动态时间推导逻辑；Sparks 使用固定密钥组轮播
+// 广播控制由各平台通过 platform_findmy_adv_* 回调实现
 // ============================================================
 
 #include "yuitag_config.h"
@@ -25,6 +25,7 @@ bool yuitag_findmy_is_enabled(void);
 
 // ---- 轮转周期配置 (全平台通用) ----
 void     yuitag_findmy_set_period(uint32_t seconds);
+void     yuitag_findmy_persist_period(void);
 uint32_t yuitag_findmy_get_period(void);
 uint32_t yuitag_findmy_period_index_to_seconds(uint8_t index);
 uint8_t  yuitag_findmy_period_seconds_to_index(uint32_t seconds);
@@ -51,6 +52,7 @@ bool     yuitag_findmy_time_sync(uint32_t unix_time);
 uint32_t yuitag_findmy_get_current_time(void);
 uint32_t yuitag_findmy_get_current_period(void);
 bool     yuitag_findmy_is_time_synced(void);
+bool     yuitag_findmy_is_time_live_synced(void);
 void     yuitag_findmy_persist_time(void);
 
 bool     yuitag_findmy_get_seed(uint8_t seedOut[FINDMY_SEED_LEN]);

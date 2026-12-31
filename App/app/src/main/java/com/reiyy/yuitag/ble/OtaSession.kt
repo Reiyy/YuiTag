@@ -17,32 +17,29 @@ class OtaSession(
 
     suspend fun writeFirmware(data: ByteArray, useWriteNoResponse: Boolean = true): Boolean {
         val c = otaDataChar ?: return false
-        if (useWriteNoResponse) {
-            try {
-                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                c.value = data
-                return gatt.writeCharacteristic(c)
-            } catch (e: Exception) { return false }
-        }
         val deferred = CompletableDeferred<Boolean>()
         writeDeferred = deferred
+        val writeType = if (useWriteNoResponse) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
         try {
-            c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            c.value = data
-            val ok = gatt.writeCharacteristic(c)
+            val ok = gatt.writeCharacteristicCompat(c, data, writeType)
             if (!ok) {
-                writeDeferred = null
+                if (writeDeferred === deferred) writeDeferred = null
                 return false
             }
         } catch (e: Exception) {
-            writeDeferred = null
+            if (writeDeferred === deferred) writeDeferred = null
             return false
         }
         return try {
-            withTimeout(15000L) { deferred.await() }
+            withTimeout(if (useWriteNoResponse) 5000L else 15000L) { deferred.await() }
         } catch (_: Exception) {
-            writeDeferred = null
             false
+        } finally {
+            if (writeDeferred === deferred) writeDeferred = null
         }
     }
 
@@ -51,22 +48,25 @@ class OtaSession(
         val deferred = CompletableDeferred<Boolean>()
         writeDeferred = deferred
         try {
-            c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            c.value = byteArrayOf(opcode)
-            val ok = gatt.writeCharacteristic(c)
+            val ok = gatt.writeCharacteristicCompat(
+                c,
+                byteArrayOf(opcode),
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            )
             if (!ok) {
-                writeDeferred = null
+                if (writeDeferred === deferred) writeDeferred = null
                 return false
             }
         } catch (e: Exception) {
-            writeDeferred = null
+            if (writeDeferred === deferred) writeDeferred = null
             return false
         }
         return try {
             withTimeout(timeoutMs) { deferred.await() }
         } catch (_: Exception) {
-            writeDeferred = null
             false
+        } finally {
+            if (writeDeferred === deferred) writeDeferred = null
         }
     }
 

@@ -47,22 +47,36 @@ object YuiTagProtocol {
     // 厂商识别码 (Company ID)
     const val COMPANY_ID = 0x7722
 
-    // 厂商数据协议版本（广播厂商数据第一字节）
-    const val ADV_VERSION_V1 = 0x01.toByte()
+    // 厂商数据协议版本（仅 V2）
+    const val PROTOCOL_VERSION_V2 = 2
+    const val ADV_VERSION_V2 = 0x02.toByte()
 
-    /**
-     * 构造标准硬件级扫描过滤器：
-     * 显式匹配 Company ID (0x7722) 及 V1 协议版本首字节 (0x01)，掩码 0xFF。
-     * 避免部分蓝牙芯片在锁屏/休眠时由于空字节掩码导致硬件过滤被拒绝或静默丢包。
-     */
-    fun createScanFilter(): ScanFilter {
-        return ScanFilter.Builder()
-            .setManufacturerData(
-                COMPANY_ID,
-                byteArrayOf(ADV_VERSION_V1),
-                byteArrayOf(0xFF.toByte())
-            )
-            .build()
+    // 厂商数据：StateFlags 位定义 & 不可用电量哨兵值
+    const val ADV_FLAG_BOUND       = 0x01   // Bit 0: 0=未绑定, 1=已绑定
+    const val ADV_FLAG_HAS_ECDH    = 0x02   // Bit 1: 0=Sparks无ECDH, 1=Starlight支持ECDH
+    const val ADV_FLAG_TIME_SYNCED = 0x04   // Bit 2: 0=未校时/无密钥, 1=已校时/密钥就绪
+    const val ADV_BATTERY_UNAVAILABLE = 0xFF
+
+    /** 硬件扫描过滤器：匹配 Company ID (0x7722) 及 V2 版本字节 (0x02)。 */
+    fun createScanFilters(): List<ScanFilter> {
+        return listOf(
+            ScanFilter.Builder()
+                .setManufacturerData(
+                    COMPANY_ID,
+                    byteArrayOf(ADV_VERSION_V2),
+                    byteArrayOf(0xFF.toByte())
+                )
+                .build()
+        )
+    }
+
+    /** 兼容硬件扫描过滤器：仅匹配 YuiTag Company ID (0x7722)，同时捕获 V1 (0x01) 与 V2 (0x02) 广播（迁移扫描专用）。 */
+    fun createAnyYuiTagScanFilters(): List<ScanFilter> {
+        return listOf(
+            ScanFilter.Builder()
+                .setManufacturerData(COMPANY_ID, byteArrayOf(), byteArrayOf())
+                .build()
+        )
     }
 
     // 设备名称前缀
@@ -70,6 +84,7 @@ object YuiTagProtocol {
     const val DEVICE_NAME_PREFIX_SPARKS = "YuiTag Sparks"
 
     // --- 指令与动作定义 ---
+    const val CMD_GET_NONCE           = 0x05.toByte()   // 获取连接级防重放挑战字 (明文握手)
     const val CMD_ID_RING             = 0x07.toByte()   // 响铃指令
     const val CMD_ID_UNBIND           = 0x7F.toByte()   // 解绑指令
     const val CMD_ID_HEARTBEAT        = 0x06.toByte()   // 心跳指令
@@ -77,12 +92,13 @@ object YuiTagProtocol {
     const val CMD_ACTION_OFF          = 0x00.toByte()
     const val CMD_ACTION_EXEC         = 0xFF.toByte()   // 心跳/解绑等确认动作
 
-    // Parameter Config commands (0xAA46)
+    // 参数配置指令
     const val CMD_NAME_WRITE          = 0x4E.toByte()   // 设备名称写入
     const val CMD_INTERVAL_CONFIG     = 0x54.toByte()   // 广播间隔配置
     const val CMD_TX_POWER_CONFIG     = 0x58.toByte()   // 广播发射功率配置
     const val CMD_FINDMY_TX_POWER_CONFIG = 0x65.toByte() // Find My 广播发射功率配置
     const val FINDMY_ENABLE           = 0x60.toByte()   // Find My 网络开关
+    const val CMD_PARAM_BATCH_WRITE   = 0x70.toByte()   // 参数 TLV 批量写入
 
     // Find My 支持状态（PARAM 配置字节）
     const val FINDMY_STATUS_DISABLED    = 0x00  // 支持 Find My，但未启用
@@ -93,7 +109,7 @@ object YuiTagProtocol {
     const val CMD_FINDMY_TIME_SYNC      = 0x62.toByte()   // 校时
     const val CMD_FINDMY_STATUS         = 0x63.toByte()   // 查询 Find My 状态
     const val CMD_FINDMY_PERIOD_CONFIG  = 0x64.toByte()   // 密钥轮换时间窗口配置
-    const val CMD_FINDMY_KEYS_SYNC      = 0x66.toByte()   // 固定密钥组分片同步 (Sparks 低配版)
+    const val CMD_FINDMY_KEYS_SYNC      = 0x66.toByte()   // 固定密钥同步 (Sparks)
     const val CMD_FINDMY_INTERVAL_CONFIG = 0x67.toByte()  // Find My 广播间隔配置
 
     // Find My 固定密钥传输子操作码与参数边界
@@ -106,7 +122,7 @@ object YuiTagProtocol {
 
     // 绑定验证
     const val CMD_BIND_VERIFY         = 0x56.toByte()   // 绑定验证
-    const val CMD_BATTERY             = 0x50.toByte()   // 电池指令 (写=触发检测, 读=直接读取)
+    const val CMD_BATTERY             = 0x50.toByte()   // 电量查询 (写指令后 Notify 返回当前电量)
 
     // 查找模式
     const val CMD_FIND_INTERVAL_CONFIG = 0x46.toByte()   // 查找模式广播间隔配置
@@ -122,30 +138,40 @@ object YuiTagProtocol {
     const val STATUS_SUCCESS           = 0x0A
     const val STATUS_FAILED            = 0x0B
     const val STATUS_AES_DECRYPT_ERROR = 0x0C
-    const val STATUS_CRC_ERROR         = 0x0D
+    const val STATUS_AUTH_ERROR        = 0x0D
+    const val STATUS_CRC_ERROR         = STATUS_AUTH_ERROR
     const val STATUS_UNKNOWN           = 0xFF
 
-    // 绑定验证状态
-    const val BIND_VERIFY_OK   = 0x01
-    const val BIND_VERIFY_FAIL = 0x00
-
-    // GATT 帧格式说明：
-    // 发送帧：[CMD(1B)][Action/Data(nB)][CRC(1B)] → AES-128-CTR 加密
-    // 通知帧：[Seq(1B)][Status(1B)] = 2 字节
+    // V2 帧格式（与固件 yuitag_config_common.h 对齐）：
+    // 握手：[0x00, 0x05] -> 通知：[0x00, 0x0A, ConnNonce(8B)]
+    // 请求：[Seq(1B)][Salt(3B)] + AES-CTR(IV=[Seq,Salt,ConnNonce(8B),0..0(4B)], [CMD(1B)][Data(nB)]) + HMAC-SHA256(ConnNonce || Header || Cipher)[0..3]
+    // 通知：[Seq(1B)][Status(1B)][OptionalPayload...]
+    const val V2_HEADER_LEN = 4
+    const val V2_CONN_NONCE_LEN = 8
+    const val V2_TAG_LEN = 4
+    const val V2_OVERHEAD_LEN = V2_HEADER_LEN + V2_TAG_LEN
+    const val FRAME_PLAIN_MIN_LEN = 2
+    const val CMD_DECRYPT_BUF_MAX_LEN = 36
+    const val PARAM_READ_BUF_MAX_LEN = 40
+    const val PARAM_DECRYPT_BUF_MAX_LEN = 204
 
     // --- 数据模型 ---
 
     data class ParsedAdData(
         val version: Int,
-        val shortUid: String,    // 2 字节短 UID（4 位十六进制字符）
-        val isBound: Boolean,    // true=正常模式, false=未绑定模式
-        val battery: Int?        // 电量百分比（正常模式下电量 <20% 时携带）
-    )
+        val uid: String,                 // 6 字节完整 UID（12 位大写十六进制字符）
+        val isBound: Boolean,            // true=正常模式, false=未绑定模式
+        val battery: Int?,               // 电量百分比（0..100，未绑定或不可用时为 null）
+        val hasEcdh: Boolean? = null,    // true=支持ECDH(Starlight), false=不支持(Sparks)
+        val timeSynced: Boolean? = null  // true=FindMy时间/固定密钥已就绪
+    ) {
+        val shortUid: String get() = uid.take(4)
+    }
 
     data class DeviceDisInfo(
         val deviceName: String,
         val modelNumber: String,     // 原始值: "产品名|型号" (| 分隔)
-        val serialNumber: String,    // 8-byte full UID as hex string
+        val serialNumber: String,    // 设备序列号（DIS 读取）
         val firmwareVersion: String, // 原始值: "固件版本|平台" (| 分隔)
         val hardwareVersion: String,
         val manufacturer: String,
@@ -155,7 +181,7 @@ object YuiTagProtocol {
         val productName: String get() = modelNumber.split("|").getOrElse(0) { modelNumber }.trim()
         /** 从 MODEL_NUMBER 拆分的产品型号（| 后） */
         val productModel: String get() = modelNumber.split("|").getOrElse(1) { "" }.trim()
-        /** 从 FW_VERSION 拆分的固件版本（| 前） */
+        /** 从 FW_VERSION 拆分的固件平台（| 后） */
         val firmwarePlatform: String get() = firmwareVersion.split("|").getOrElse(1) { "" }.trim()
         /** 纯固件版本号（去掉平台后缀） */
         val firmwareVer: String get() = firmwareVersion.split("|").getOrElse(0) { firmwareVersion }.trim()
@@ -188,7 +214,7 @@ object YuiTagProtocol {
 
     /**
      * 解析 PARAM 特征值 (0xAA46) 原始字节。
-     * 格式: [nameLen(1)][name(n)][advInt(2 LE)][findInt(2 LE)][findmy(1)][period(1)][txPower(1)][min(1)][max(1)][findmyTxPower(1)]
+     * 格式: [nameLen(1)][name(n)][advInt(2 LE)][findInt(2 LE)][findmy(1)][period(1)][txPower(1)][min(1)][max(1)][findmyTxPower(1)][findmyAdvInt(2 LE)]
      * 缺失字段使用默认值。
      */
     fun parseParamConfig(value: ByteArray): DeviceParamInfo {
@@ -393,37 +419,42 @@ object YuiTagProtocol {
 
     // --- 广播数据解析 ---
 
-    /**
-     * 解析自定义厂商数据（Manufacturer Specific Data）。
-     * Android 协议栈已自动剥离 2 字节 Company ID。
-     *
-     * 绑定模式：  3 字节 [版本(1)][短UID(2)]
-     * 未绑定模式：4 字节 [版本(1)][短UID(2)][绑定状态=0x00]
-     */
-    fun parseManufacturerData(record: ScanRecord): ParsedAdData? {
-        val data = record.getManufacturerSpecificData(COMPANY_ID) ?: return null
-        if (data.size < 3) return null
+    /** 解析 V2 厂商数据载荷 [版本=0x02(1)][FullUID(6)][StateFlags(1)][Battery(1)]（协议栈已剥离 Company ID）。 */
+    fun parseManufacturerDataBytes(data: ByteArray): ParsedAdData? {
+        if (data.size < 9) return null
 
         val version = data[0].toInt() and 0xFF
-
-        // 协议版本兼容性检查
-        if (!isVersionSupported(version)) {
-            FileLog.w("YuiTagProtocol", "不支持的协议版本: $version, 支持: $supportedProtocolVersions")
+        if (version != PROTOCOL_VERSION_V2) {
+            FileLog.w("YuiTagProtocol", "不支持的协议版本: $version (仅支持 V$PROTOCOL_VERSION_V2)")
             return null
         }
 
-        val shortUid = buildString {
-            for (i in 1..2) append("%02X".format(data[i]))
+        val uid = buildString(12) {
+            for (i in 1..6) append("%02X".format(data[i]))
         }
 
-        val isBound = data.size < 4 || data[3].toInt() != 0x00
+        val flags = data[7].toInt() and 0xFF
+        val isBound = (flags and ADV_FLAG_BOUND) != 0
+        val hasEcdh = (flags and ADV_FLAG_HAS_ECDH) != 0
+        val timeSynced = (flags and ADV_FLAG_TIME_SYNCED) != 0
 
-        val batteryData = record.getServiceData(BATTERY_SERVICE_UUID)
-        val battery = if (batteryData != null && batteryData.isNotEmpty()) {
-            batteryData[0].toInt() and 0xFF
-        } else null
+        val rawBattery = data[8].toInt() and 0xFF
+        val battery = if (isBound && rawBattery in 0..100) rawBattery else null
 
-        return ParsedAdData(version, shortUid, isBound, battery)
+        return ParsedAdData(
+            version = version,
+            uid = uid,
+            isBound = isBound,
+            battery = battery,
+            hasEcdh = hasEcdh,
+            timeSynced = timeSynced
+        )
+    }
+
+    /** 解析 ScanRecord 中的 V2 厂商数据（Company ID = 0x7722）。 */
+    fun parseManufacturerData(record: ScanRecord): ParsedAdData? {
+        val data = record.getManufacturerSpecificData(COMPANY_ID) ?: return null
+        return parseManufacturerDataBytes(data)
     }
 
     /** 从广播名称提取短 UID（匹配末尾 4 位十六进制字符） */
@@ -432,12 +463,16 @@ object YuiTagProtocol {
         return regex.find(name)?.groupValues?.get(1)?.uppercase()
     }
 
-    /** 判断短 UID 是否匹配目标 UID（目标 UID 可以是 8 字节完整 UID 或 2 字节短 UID） */
-    fun uidMatches(shortUid: String, targetUid: String): Boolean {
-        if (targetUid.length == 4) {
-            return shortUid.equals(targetUid, ignoreCase = true)
+    /** 判断扫描到的 UID（12 位完整 UID 或 4 位短 UID）是否匹配目标 UID。 */
+    fun uidMatches(candidateUid: String, targetUid: String): Boolean {
+        if (candidateUid.isEmpty() || targetUid.isEmpty()) return false
+        if (candidateUid.length == targetUid.length) {
+            return candidateUid.equals(targetUid, ignoreCase = true)
         }
-        return targetUid.take(4).equals(shortUid, ignoreCase = true)
+        if (candidateUid.length == 4 || targetUid.length == 4) {
+            return candidateUid.take(4).equals(targetUid.take(4), ignoreCase = true)
+        }
+        return false
     }
 
     // --- 辅助工具方法 ---
@@ -445,95 +480,30 @@ object YuiTagProtocol {
     fun formatUidDisplay(uid: String): String =
         uid.chunked(2).joinToString(":") { it.uppercase() }
 
-    /** 校验 2 字节通知响应 [Seq][Status] 是否为成功 */
-    fun isNotificationSuccess(data: ByteArray): Boolean {
-        val status = when (data.size) {
-            2 -> data[1].toInt() and 0xFF
-            else -> data.firstOrNull()?.toInt()?.and(0xFF) ?: 0xFF
-        }
-        return status == STATUS_SUCCESS
-    }
+    /** 校验 (Seq, Status, OptionalPayload...) 通知是否成功 */
+    fun isNotificationSuccess(data: ByteArray): Boolean =
+        data.size >= 2 && (data[1].toInt() and 0xFF) == STATUS_SUCCESS
 
-    /** 从通知帧提取状态字节 */
-    fun extractStatus(data: ByteArray): Int = when (data.size) {
-        2 -> data[1].toInt() and 0xFF
-        else -> data.firstOrNull()?.toInt()?.and(0xFF) ?: 0xFF
-    }
+    /** 提取 (Seq, Status, OptionalPayload...) 状态字节，长度不足 2B 返回 STATUS_UNKNOWN */
+    fun extractStatus(data: ByteArray): Int =
+        if (data.size >= 2) data[1].toInt() and 0xFF else STATUS_UNKNOWN
 
-    /** 从通知帧提取序号字节 */
-    fun extractSeq(data: ByteArray): Int = when (data.size) {
-        2 -> data[0].toInt() and 0xFF
-        else -> 0
-    }
+    /** 提取 (Seq, Status, OptionalPayload...) 序号，长度不足 2B 返回 -1 */
+    fun extractSeq(data: ByteArray): Int =
+        if (data.size >= 2) data[0].toInt() and 0xFF else -1
+
+    /** 提取统一通知的可选载荷部分（第 2 字节之后） */
+    fun extractPayload(data: ByteArray): ByteArray =
+        if (data.size > 2) data.copyOfRange(2, data.size) else ByteArray(0)
 
     fun statusDescription(status: Int): String = when (status) {
         STATUS_SUCCESS -> "成功"
         STATUS_FAILED -> "失败"
         STATUS_AES_DECRYPT_ERROR -> "AES解密错误"
-        STATUS_CRC_ERROR -> "CRC校验错误"
+        STATUS_AUTH_ERROR -> "认证校验错误"
         STATUS_UNKNOWN -> "未知指令"
-        BIND_VERIFY_OK -> "绑定验证成功"
-        BIND_VERIFY_FAIL -> "绑定验证失败"
         else -> "未知状态(0x%02X)".format(status)
     }
-
-    // --- 协议版本兼容扩展 ---
-
-    /** 已知协议版本 */
-    enum class ProtocolVersion(val code: Int) {
-        V1(1);  // 当前唯一版本，后续可扩展 V2(2) 等
-
-        companion object {
-            fun fromCode(code: Int): ProtocolVersion =
-                entries.firstOrNull { it.code == code } ?: V1
-        }
-    }
-
-    /** 协议版本对应的行为差异接口 */
-    interface ProtocolHandler {
-        val version: ProtocolVersion
-
-        /** 解析制造商数据（不同版本字段布局可能不同） */
-        fun parseManufacturerData(record: ScanRecord): ParsedAdData?
-
-        /** 构建指定指令帧 */
-        fun buildCommandFrame(cmdId: Byte, action: Byte, aesKey: ByteArray): ByteArray
-
-        /** 构建心跳帧 */
-        fun buildHeartbeatFrame(aesKey: ByteArray): ByteArray
-
-        /** 构建解绑帧 */
-        fun buildUnbindFrame(aesKey: ByteArray): ByteArray
-    }
-
-    /** 默认 V1 协议处理器 */
-    private object V1Handler : ProtocolHandler {
-        override val version = ProtocolVersion.V1
-
-        override fun parseManufacturerData(record: ScanRecord): ParsedAdData? =
-            YuiTagProtocol.parseManufacturerData(record)
-
-        override fun buildCommandFrame(cmdId: Byte, action: Byte, aesKey: ByteArray): ByteArray =
-            CryptoUtils.buildCommandFrame(cmdId, action, aesKey)
-
-        override fun buildHeartbeatFrame(aesKey: ByteArray): ByteArray =
-            CryptoUtils.buildHeartbeatFrame(aesKey)
-
-        override fun buildUnbindFrame(aesKey: ByteArray): ByteArray =
-            CryptoUtils.buildUnbindFrame(aesKey)
-    }
-
-    /** 根据协议版本获取对应的处理器 */
-    fun getHandler(versionCode: Int): ProtocolHandler = when (ProtocolVersion.fromCode(versionCode)) {
-        ProtocolVersion.V1 -> V1Handler
-    }
-
-    /** 当前 APP 支持的协议版本列表 */
-    val supportedProtocolVersions: Set<Int> = setOf(ProtocolVersion.V1.code)
-
-    /** 检查协议版本是否兼容 */
-    fun isVersionSupported(versionCode: Int): Boolean =
-        versionCode in supportedProtocolVersions
 
     /** 判断是否为低配版 Sparks 设备（按默认名称前缀判断） */
     fun isSparksDevice(name: String?): Boolean =
@@ -557,7 +527,7 @@ object YuiTagProtocol {
 
     enum class OtaPlatform { SSV5, NCS, UNKNOWN }
 
-    /** 根据固件平台标识判定 OTA 方案：SSv5 为 Bg22 本地 OTA，NCS 为 nRF MCUmgr SMP */
+    /** 根据固件平台标识判定 OTA 方案：SSv5 为 BG22 本地 OTA，NCS 为 nRF MCUmgr SMP */
     fun otaPlatformOf(firmwarePlatform: String): OtaPlatform =
         when (firmwarePlatform.trim().uppercase()) {
             "SSV5" -> OtaPlatform.SSV5
@@ -572,4 +542,3 @@ object YuiTagProtocol {
     fun supportsOta(productModel: String): Boolean =
         productModel.trim().uppercase() !in OTA_UNSUPPORTED_MODELS
 }
-

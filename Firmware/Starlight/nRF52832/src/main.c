@@ -41,23 +41,23 @@ static void bt_ready(int err)
 
     yuitag_ble_set_device_name(g_dev.deviceName);
     yuitag_ble_update_dis_values(&g_dev);
-    yuitag_ble_update_param_value(&g_dev);
-
-    yuitag_ble_update_advertising(&g_dev, true);
 
 #ifndef IS_SPARKS
     yuitag_findmy_init();
-    yuitag_ble_update_param_value(&g_dev);
     if (g_dev.findmyEnabled) {
-        if (!yuitag_findmy_enable()) {
+        if (yuitag_findmy_enable()) {
+            yuitag_findmy_update_battery(g_dev.batteryLevel);
+        } else if (!g_dev.isBound || !yuitag_findmy_has_seed()) {
             g_dev.findmyEnabled = false;
             platform_log("[FINDMY] Enable failed at boot, reverting flag");
-            yuitag_ble_update_param_value(&g_dev);
         } else {
-            yuitag_findmy_update_battery(g_dev.batteryLevel);
+            platform_log("[FINDMY] Deferred at boot until time sync");
         }
     }
 #endif
+    yuitag_ble_update_param_value(&g_dev);
+
+    yuitag_ble_update_advertising(&g_dev, true);
 
     app_mark_initialized();
     platform_log("[BOOT] YuiTag initialized");

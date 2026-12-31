@@ -52,12 +52,12 @@ data class NotificationEntity(
     val id: Long = 0,
     val type: String, // 对应 NotificationType.code
     val level: String, // 对应 NotificationLevel.code
-    val sender: String, // 通知发送方 (例如 "钥匙扣 Tag (A1B2)"、"YuiTag 系统")
-    val deviceUid: String? = null, // 关联的设备短 UID (为空代表系统或全局通知)
-    val title: String, // 通知标题
-    val content: String, // 通知详细正文
-    val timestamp: Long = System.currentTimeMillis(), // 产生时间戳
-    val isRead: Boolean = false, // 已读/未读状态
+    val sender: String, // 通知发送方
+    val deviceUid: String? = null, // 关联设备 UID (为空代表全局通知)
+    val title: String,
+    val content: String,
+    val timestamp: Long = System.currentTimeMillis(),
+    val isRead: Boolean = false,
     val actionRoute: String? = null, // 点击跳转路由 (如 detail/{uid}, otaFirmwareUpdate/{uid}, about)
     val extraData: String? = null // 预留扩展元数据
 )

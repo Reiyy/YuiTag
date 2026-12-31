@@ -20,7 +20,15 @@ class NcsOtaSession(
     var onDisconnected: (() -> Unit)? = null
 
     private var seq = 0
+    private var writeDeferred: CompletableDeferred<Boolean>? = null
     private var notifyDeferred: CompletableDeferred<ByteArray>? = null
+
+    /** GATT 写入完成回调（等待底层释放 mDeviceBusy，防止与 Notify 乱序竞争） */
+    fun handleWriteComplete(status: Int) {
+        val d = writeDeferred
+        writeDeferred = null
+        if (d != null && d.isActive) d.complete(status == BluetoothGatt.GATT_SUCCESS)
+    }
 
     /** GATT 通知回调（SMP 响应） */
     fun handleNotify(value: ByteArray) {
@@ -36,23 +44,33 @@ class NcsOtaSession(
     }
 
     private suspend fun send(frame: ByteArray, timeoutMs: Long = 15000L): McumgrProtocol.Response? {
-        val deferred = CompletableDeferred<ByteArray>()
-        notifyDeferred = deferred
+        val wDeferred = CompletableDeferred<Boolean>()
+        val nDeferred = CompletableDeferred<ByteArray>()
+        writeDeferred = wDeferred
+        notifyDeferred = nDeferred
         return try {
-            smpChar.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-            smpChar.value = frame
-            if (!gatt.writeCharacteristic(smpChar)) {
-                notifyDeferred = null
+            if (!gatt.writeCharacteristicCompat(
+                    smpChar,
+                    frame,
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                )
+            ) {
                 return null
             }
-            val resp = withTimeout(timeoutMs) { deferred.await() }
+            val resp = withTimeout(timeoutMs) {
+                val writeOk = wDeferred.await()
+                if (!writeOk) return@withTimeout null
+                nDeferred.await()
+            } ?: return null
             FileLog.d("NcsOta", "收到 SMP 响应 len=${resp.size} hex=${resp.joinToString("") { "%02x".format(it) }}")
             val parsed = McumgrProtocol.parseResponse(resp)
             FileLog.d("NcsOta", "解析 SMP 响应: op=${parsed?.op} id=${parsed?.id} rc=${parsed?.rc} payload=${parsed?.payload}")
             parsed
         } catch (_: Exception) {
-            notifyDeferred = null
             null
+        } finally {
+            if (writeDeferred === wDeferred) writeDeferred = null
+            if (notifyDeferred === nDeferred) notifyDeferred = null
         }
     }
 
@@ -159,6 +177,8 @@ class NcsOtaSession(
     fun disconnect() {
         try { gatt.disconnect() } catch (_: Exception) {}
         try { gatt.close() } catch (_: Exception) {}
+        writeDeferred?.let { if (it.isActive) it.complete(false) }
+        writeDeferred = null
         notifyDeferred?.let { if (it.isActive) it.complete(ByteArray(0)) }
         notifyDeferred = null
     }

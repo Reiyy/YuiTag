@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.reiyy.yuitag.data.local.toDomainModel
 import java.io.File
 import java.io.FileOutputStream
@@ -268,6 +270,19 @@ class DeviceRepository(
         }
     }
 
+    /** OTA 升级后清空本地版本信息缓存，促使下次详情页从 DIS 读取最新 FW_REV/SW_REV */
+    suspend fun clearDeviceVersionInfo(uid: String) {
+        dao.clearDeviceVersionInfo(uid)
+        _boundDevicesCache.update { current ->
+            val existing = current[uid]
+            if (existing != null) current + (uid to existing.copy(firmwareVersion = "", coreVersion = "")) else current
+        }
+        _scannedDevices.update { current ->
+            val existing = current[uid]
+            if (existing != null) current + (uid to existing.copy(firmwareVersion = "", coreVersion = "")) else current
+        }
+    }
+
     /** 更新设备配置（名称、类型、自定义图标） */
     suspend fun updateDeviceConfig(uid: String, customName: String, deviceType: DeviceType, customIcon: String) {
         dao.updateNameAndType(uid, customName, deviceType.label, customIcon)
@@ -329,6 +344,16 @@ class DeviceRepository(
     /** 更新设备广播配置（广播名称与广播间隔） */
     suspend fun updateBroadcastConfig(uid: String, broadcastName: String, advIntervalNormal: Int, advIntervalFind: Int) {
         dao.updateBroadcastConfig(uid, broadcastName, advIntervalNormal, advIntervalFind)
+        _boundDevicesCache.update { current ->
+            val existing = current[uid]
+            if (existing != null) {
+                current + (uid to existing.copy(
+                    broadcastName = broadcastName,
+                    advIntervalNormal = advIntervalNormal,
+                    advIntervalFind = advIntervalFind
+                ))
+            } else current
+        }
         _scannedDevices.update { current ->
             val existing = current[uid]
             if (existing != null) {
@@ -369,6 +394,18 @@ class DeviceRepository(
         _boundDevicesCache.update { current ->
             val existing = current[uid]
             if (existing != null) current + (uid to existing.copy(findmyAdvInterval = interval)) else current
+        }
+    }
+
+    /** 同步更新设备协议版本号 */
+    suspend fun updateProtocolVersion(uid: String, version: Int) {
+        if (version <= 0) return
+        val cached = _boundDevicesCache.value[uid]?.protocolVersion
+        if (cached == version) return
+        dao.updateProtocolVersion(uid, version)
+        _boundDevicesCache.update { current ->
+            val existing = current[uid]
+            if (existing != null) current + (uid to existing.copy(protocolVersion = version)) else current
         }
     }
 
@@ -423,6 +460,12 @@ class DeviceRepository(
     /** 更新 Find My 网络开关 */
     suspend fun updateFindMyEnabled(uid: String, enabled: Boolean) {
         dao.updateFindMyEnabled(uid, enabled)
+        _boundDevicesCache.update { current ->
+            val existing = current[uid]
+            if (existing != null) {
+                current + (uid to existing.copy(findmyEnabled = enabled))
+            } else current
+        }
         _scannedDevices.update { current ->
             val existing = current[uid]
             if (existing != null) {
@@ -434,6 +477,12 @@ class DeviceRepository(
     /** 更新 Find My 支持状态（false=设备不支持该功能） */
     suspend fun updateFindMySupport(uid: String, supported: Boolean) {
         dao.updateFindMySupport(uid, supported)
+        _boundDevicesCache.update { current ->
+            val existing = current[uid]
+            if (existing != null) {
+                current + (uid to existing.copy(findmySupported = supported))
+            } else current
+        }
         _scannedDevices.update { current ->
             val existing = current[uid]
             if (existing != null) {
@@ -445,6 +494,12 @@ class DeviceRepository(
     /** 更新 Find My 种子密钥 */
     suspend fun updateFindMySeed(uid: String, seed: ByteArray) {
         dao.updateFindMySeed(uid, seed)
+        _boundDevicesCache.update { current ->
+            val existing = current[uid]
+            if (existing != null) {
+                current + (uid to existing.copy(findmySeed = seed))
+            } else current
+        }
         _scannedDevices.update { current ->
             val existing = current[uid]
             if (existing != null) {
@@ -456,6 +511,12 @@ class DeviceRepository(
     /** 更新 Find My 轮换周期 */
     suspend fun updateFindMyPeriod(uid: String, seconds: Int) {
         dao.updateFindMyPeriod(uid, seconds)
+        _boundDevicesCache.update { current ->
+            val existing = current[uid]
+            if (existing != null) {
+                current + (uid to existing.copy(findmyPeriodSec = seconds))
+            } else current
+        }
         _scannedDevices.update { current ->
             val existing = current[uid]
             if (existing != null) {
@@ -658,15 +719,17 @@ class DeviceRepository(
 
     // --- 数据迁移：从 SharedPreferences 迁移旧密钥到 Room ---
 
-    suspend fun migrateLegacyKeys(androidContext: android.content.Context) {
+    private val legacyKeysMigrationMutex = Mutex()
+
+    suspend fun migrateLegacyKeys(androidContext: android.content.Context) = legacyKeysMigrationMutex.withLock {
         val settingsPrefs = androidContext.getSharedPreferences("yuitag_settings", android.content.Context.MODE_PRIVATE)
-        if (settingsPrefs.getBoolean("legacy_keys_migrated", false)) return
+        if (settingsPrefs.getBoolean("legacy_keys_migrated", false)) return@withLock
 
         val prefs = androidContext.getSharedPreferences("yuitag_keys", android.content.Context.MODE_PRIVATE)
         val allKeys = prefs.all.filterKeys { it.startsWith("aes_") }
         if (allKeys.isEmpty()) {
             settingsPrefs.edit().putBoolean("legacy_keys_migrated", true).apply()
-            return
+            return@withLock
         }
 
         var migratedCount = 0
@@ -705,6 +768,17 @@ class DeviceRepository(
         settingsPrefs.edit().putBoolean("legacy_keys_migrated", true).apply()
     }
 
+    /** [临时迁移工具 - 后续版本可整体移除] 短 UID 升级为完整 UID 后同步清理并刷新内存缓存 */
+    suspend fun onLegacyUidMigrated(oldUid: String, newUid: String) {
+        val oldBt = deviceRefs.remove(oldUid)
+        if (oldBt != null) {
+            deviceRefs.putIfAbsent(newUid, oldBt)
+        }
+        lastSeenWriteThrottle.remove(oldUid)
+        _scannedDevices.update { it - oldUid }
+        loadBoundKeysToCache()
+    }
+
     // --- GATT FindSession 会话管理 ---
 
     private val repositoryScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -735,9 +809,9 @@ class DeviceRepository(
         repositoryScope.launch {
             try {
                 if (wasRingActive) {
-                    session.sendRingAwait(false, timeoutMs = 800L)
+                    session.sendRingAwait(false, timeoutMs = 2000L)
                 }
-                session.sendFindModeAwait(false, timeoutMs = 1200L)
+                session.sendFindModeAwait(false, timeoutMs = 2500L)
                 FileLog.i("DeviceRepo", "查找模式关闭指令已确认发送: uid=$uid")
             } catch (e: Exception) {
                 FileLog.w("DeviceRepo", "退出查找模式指令发送异常: ${e.message}")
